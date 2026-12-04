@@ -27,6 +27,8 @@ class CameraWorker(QThread):
         sensitivity: int = 75,
         smoothing: int = 60,
         model_path: str | None = None,
+        small_hand_boost: bool = True,
+        draw_mode: bool = False,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -38,6 +40,8 @@ class CameraWorker(QThread):
 
         self.engine = GestureEngine(model_path=model_path)
         self.engine.update_tuning(sensitivity, smoothing)
+        self.engine.set_small_hand_boost(small_hand_boost)
+        self.engine.set_draw_mode(draw_mode)
 
     def set_mirror(self, mirror: bool) -> None:
         self._mirror = mirror
@@ -47,6 +51,12 @@ class CameraWorker(QThread):
 
     def set_tuning(self, sensitivity: int, smoothing: int) -> None:
         self.engine.update_tuning(sensitivity, smoothing)
+
+    def set_small_hand_boost(self, enabled: bool) -> None:
+        self.engine.set_small_hand_boost(enabled)
+
+    def set_draw_mode(self, enabled: bool) -> None:
+        self.engine.set_draw_mode(enabled)
 
     def request_model_reload(self, model_path: str) -> None:
         self._pending_model_path = model_path

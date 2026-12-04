@@ -55,7 +55,7 @@ class _AddMappingDialog(QDialog):
         self.action_input.setPlaceholderText("e.g., Launches Visual Studio Code")
 
         self.category_combo = QComboBox()
-        self.category_combo.addItems(["Apps", "Cursor", "Navigation", "Media", "System", "Safety", "General"])
+        self.category_combo.addItems(["Apps", "Cursor", "Navigation", "Web", "Drawing", "Media", "System", "Safety", "General"])
 
         self.desc_input = QLineEdit()
         self.desc_input.setPlaceholderText("Short description of how this command behaves")
@@ -235,9 +235,18 @@ class MappingsView(QWidget):
             btn_layout.addWidget(test_btn)
             self.table.setCellWidget(row, 5, btn_wrap)
 
+    _INTENT_TEST_PHRASES = {
+        "v_web_search": "Search for hand gesture recognition",
+        "v_open_website": "Open YouTube",
+        "v_browser_nav": "Scroll down",
+        "v_edit_cmds": "Undo",
+    }
+
     def _test_mapping(self, mapping: CommandMapping) -> None:
         if mapping.modality == "gesture":
             self.controller.trigger_gesture(mapping.id, 0.96)
+        elif mapping.id in self._INTENT_TEST_PHRASES:
+            self.controller.trigger_voice_command(self._INTENT_TEST_PHRASES[mapping.id], 0.95)
         else:
             phrase = mapping.trigger.replace("Say ", "").replace("say ", "").strip('"').strip("'")
             self.controller.trigger_voice_command(phrase, 0.95)

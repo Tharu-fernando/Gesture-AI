@@ -265,12 +265,21 @@ class _VideoCanvas(QWidget):
                     painter.drawEllipse(qp, 3.2, 3.2)
 
             # Live pinch connector highlight
-            if res.gesture_id == "g_pinch_click":
+            if res.gesture_id in ("g_pinch_click", "g_draw_pen"):
                 p4, p8 = _map(res.landmarks[4]), _map(res.landmarks[8])
                 mid = QPointF((p4.x() + p8.x()) * 0.5, (p4.y() + p8.y()) * 0.5)
-                painter.setPen(QPen(QColor(COLORS["accent_fusion"]), 2.6))
-                painter.setBrush(QColor(52, 211, 153, 80))
+                pen_col = QColor("#F472B6") if res.gesture_id == "g_draw_pen" else QColor(COLORS["accent_fusion"])
+                painter.setPen(QPen(pen_col, 2.6))
+                painter.setBrush(QColor(pen_col.red(), pen_col.green(), pen_col.blue(), 80))
                 painter.drawEllipse(mid, 14, 14)
+
+            # Draw Mode three-finger undo hold progress
+            if res.hold_progress > 0.01:
+                hold_center = _map(res.landmarks[9])
+                arc_rect = QRectF(hold_center.x() - 28, hold_center.y() - 28, 56, 56)
+                painter.setPen(QPen(QColor("#F472B6"), 3.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawArc(arc_rect, 90 * 16, int(-res.hold_progress * 360 * 16))
 
             # Live Open Palm hold progress arc
             if res.palm_hold_progress > 0.01:
@@ -371,6 +380,9 @@ class _VideoCanvas(QWidget):
         elif self.controller.gesture_paused:
             g_text = "PAUSED (OPEN PALM)"
             g_col = QColor(COLORS["accent_warning"])
+        elif self.controller.draw_mode_active:
+            g_text = "DRAW MODE (PAINT)"
+            g_col = QColor("#F472B6")
         else:
             g_text = "VISION TRACKING READY"
             g_col = QColor(COLORS["accent_vision"])
@@ -436,6 +448,30 @@ class _VideoCanvas(QWidget):
                 painter.setPen(QPen(QColor(34, 211, 238, a), 3.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
                 painter.drawLine(QPointF(cx - 22, y + 12), QPointF(cx, y))
                 painter.drawLine(QPointF(cx, y), QPointF(cx + 22, y + 12))
+
+        elif gid == "g_two_fingers_side":
+            # Animated sideways chevrons (left & right)
+            offset = (elapsed * 75) % 44
+            for side in (-1, 1):
+                for i in range(3):
+                    x = cx + side * (20 + i * 24 + offset * 0.6)
+                    a = int(max(30, min(240, 240 - i * 45)) * fade)
+                    painter.setPen(QPen(QColor(34, 211, 238, a), 3.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                    painter.drawLine(QPointF(x - side * 12, cy - 22), QPointF(x, cy))
+                    painter.drawLine(QPointF(x, cy), QPointF(x - side * 12, cy + 22))
+
+        elif gid in ("g_draw_pen", "g_draw_undo"):
+            col = QColor(244, 114, 182, int(220 * fade))
+            painter.setPen(QPen(col, 3.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            if gid == "g_draw_undo":
+                painter.drawArc(QRectF(cx - 30, cy - 30, 60, 60), 30 * 16, 260 * 16)
+                painter.drawLine(QPointF(cx + 26, cy - 15), QPointF(cx + 34, cy - 28))
+                painter.drawLine(QPointF(cx + 26, cy - 15), QPointF(cx + 12, cy - 18))
+            else:
+                path = QPainterPath(QPointF(cx - 60, cy + 10))
+                path.cubicTo(QPointF(cx - 20, cy - 40), QPointF(cx + 20, cy + 40), QPointF(cx + 60, cy - 10))
+                painter.drawPath(path)
 
         elif gid == "g_open_palm":
             col = QColor(COLORS["accent_warning"] if self.controller.gesture_paused else COLORS["accent_fusion"])

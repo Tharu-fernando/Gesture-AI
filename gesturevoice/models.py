@@ -71,6 +71,11 @@ class AppSettings:
     voice_confidence_threshold: int = 70   # 1-100
     fusion_mode: str = "Simultaneous (Camera + Voice)"
     hud_opacity: int = 92                  # 50-100
+    small_hand_boost: bool = True          # zoomed re-detection for small / far hands
+    natural_swipe: bool = False            # True: content follows the hand (touchscreen style)
+    draw_mode: str = "Auto (when Paint is active)"   # | "Always on" | "Off"
+    web_search_engine: str = "Google"
+    web_browser: str = "System default"
 
 
 def default_mappings() -> list[CommandMapping]:
@@ -116,6 +121,38 @@ def default_mappings() -> list[CommandMapping]:
             category="Navigation",
             enabled=True,
             hotkey_hint="3",
+        ),
+        CommandMapping(
+            id="g_two_fingers_side",
+            modality="gesture",
+            trigger="Two Fingers Sideways Swipe",
+            action="Scroll left / right",
+            description="Hold index and middle fingers up and slide them left or right to scroll sideways "
+            "(timelines, wide pages, image galleries). The first movement locks the direction.",
+            category="Navigation",
+            enabled=True,
+            hotkey_hint="",
+        ),
+        CommandMapping(
+            id="g_draw_pen",
+            modality="gesture",
+            trigger="Pinch & Hold (Draw Mode)",
+            action="Draw in MS Paint (pen down)",
+            description="In Draw Mode (auto when Paint is active): point to move the pen without drawing, "
+            "pinch thumb + index and hold while moving to draw, open fingers to lift the pen.",
+            category="Drawing",
+            enabled=True,
+            hotkey_hint="",
+        ),
+        CommandMapping(
+            id="g_draw_undo",
+            modality="gesture",
+            trigger="Three Fingers Hold (Draw Mode)",
+            action="Undo last stroke (Ctrl+Z)",
+            description="In Draw Mode, hold index + middle + ring fingers up for ~0.4s to undo the last stroke.",
+            category="Drawing",
+            enabled=True,
+            hotkey_hint="",
         ),
         CommandMapping(
             id="g_open_palm",
@@ -168,4 +205,56 @@ def default_mappings() -> list[CommandMapping]:
             enabled=True,
             hotkey_hint="8",
         ),
+        CommandMapping(
+            id="v_web_search",
+            modality="voice",
+            trigger='Say "Search for …"',
+            action="Searches the web in your browser",
+            description='e.g. "Search for pizza near me", "Search YouTube for lo-fi music", "Google weather '
+            'tomorrow", "Play cooking videos on YouTube". Engine & browser are set in Settings → Web.',
+            category="Web",
+            enabled=True,
+        ),
+        CommandMapping(
+            id="v_open_website",
+            modality="voice",
+            trigger='Say "Open YouTube" / "Go to …"',
+            action="Opens a website",
+            description='e.g. "Open YouTube", "Go to GitHub", "Open Gmail", "Go to bbc.co.uk".',
+            category="Web",
+            enabled=True,
+        ),
+        CommandMapping(
+            id="v_browser_nav",
+            modality="voice",
+            trigger='Say "Go back" / "New tab" / "Refresh"',
+            action="Browses the active browser window",
+            description='Go back, Go forward, Refresh, New tab, Close tab, Next tab, Previous tab, '
+            'Scroll down / up, Go to top / bottom, Zoom in / out, Full screen.',
+            category="Web",
+            enabled=True,
+        ),
+        CommandMapping(
+            id="v_open_paint",
+            modality="voice",
+            trigger='Say "Open Paint"',
+            action="Opens MS Paint (Draw Mode)",
+            description="Launches Microsoft Paint; Draw Mode gestures switch on while Paint is the active window.",
+            category="Drawing",
+            enabled=True,
+        ),
+        CommandMapping(
+            id="v_edit_cmds",
+            modality="voice",
+            trigger='Say "Undo" / "Bigger brush" / "Save drawing"',
+            action="Editing & Paint shortcuts",
+            description="Undo, Redo, Bigger brush, Smaller brush, Save drawing, Select all, Copy, Paste "
+            "(sent to the active window).",
+            category="Drawing",
+            enabled=True,
+        ),
     ]
+
+
+# Voice mappings handled by the natural-language intent parser rather than a literal phrase
+INTENT_VOICE_MAPPINGS = {"v_web_search", "v_open_website", "v_browser_nav", "v_edit_cmds"}

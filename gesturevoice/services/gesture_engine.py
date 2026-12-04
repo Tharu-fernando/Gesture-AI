@@ -5,6 +5,15 @@ Supports two backends seamlessly:
    `gesturevoice/assets/hand_landmarker.task` is present (or loaded via Settings).
 2. Built-in Zero-Download Fallback: OpenCV Skin-Contour + Convexity-Defect Hand
    Tracker so live webcam gesture control works immediately even offline.
+
+Small-Hand Boost: MediaPipe's palm detector sees a downscaled copy of the whole frame,
+so small or far-away hands can fall below its size limit. When the normal full-frame
+pass finds nothing, the engine re-runs detection on a zoomed crop (around the last
+known hand, or alternating left/right halves while searching) and maps the landmarks
+back to full-frame coordinates.
+
+Draw Mode (MS Paint): pinch-and-hold presses the pen, the pointer follows the index
+knuckle (stable while pinching), and a three-finger hold sends Undo.
 """
 
 from __future__ import annotations
@@ -29,6 +38,9 @@ HAND_CONNECTIONS: tuple[tuple[int, int], ...] = (
 
 DEFAULT_MODEL_PATH = Path(__file__).resolve().parent.parent / "assets" / "hand_landmarker.task"
 
+# Typical wrist -> middle-knuckle distance (normalized) for a hand at comfortable range
+_REFERENCE_HAND_SCALE = 0.16
+
 
 @dataclass
 class HandTrackingResult:
@@ -44,15 +56,21 @@ class HandTrackingResult:
     fingertips: list[tuple[float, float]] = field(default_factory=list)
 
     # Recognized gesture state
-    gesture_id: str = ""            # g_index_move | g_pinch_click | g_two_fingers_up | g_open_palm | ""
+    # g_index_move | g_pinch_click | g_double_click | g_two_fingers_up | g_two_fingers_side |
+    # g_open_palm | g_draw_hover | g_draw_pen | g_draw_undo | ""
+    gesture_id: str = ""
     gesture_label: str = ""
     confidence: float = 0.0
-    discrete_trigger: bool = False  # True on debounced rising-edge events (click, pause toggle)
+    discrete_trigger: bool = False  # True on debounced rising-edge events (click, pause toggle, undo)
 
     # Continuous control payloads
     pointer_xy: tuple[float, float] | None = None  # Normalized (0..1, 0..1) target screen coords
     scroll_delta: int = 0                          # Positive = scroll up, Negative = scroll down
+    hscroll_delta: int = 0                         # Positive = hand moved right, Negative = left
     palm_hold_progress: float = 0.0                # 0..1 visual hold ring while showing Open Palm
+    hold_progress: float = 0.0                     # 0..1 hold ring for Draw Mode undo
+    draw_mode: bool = False
+    zoom_assisted: bool = False                    # True when found via Small-Hand Boost crop
 
 
 def _dist(a: tuple[float, float], b: tuple[float, float]) -> float:
@@ -84,8 +102,22 @@ class _GestureStateMachine:
         self._palm_hold_start: float | None = None
         self._last_palm_toggle_ts: float = 0.0
 
-        self._last_two_finger_y: float | None = None
+        # Two-finger scroll (axis-locked per stroke, like a laptop trackpad)
+        self._last_two_finger_xy: tuple[float, float] | None = None
         self._last_scroll_ts: float = 0.0
+        self._scroll_axis: Literal["v", "h"] | None = None
+        self._axis_accum: list[float] = [0.0, 0.0]
+        self._last_scroll_motion_ts: float = 0.0
+
+        # Draw Mode
+        self._pen_down: bool = False
+        self._pen_candidate_ts: float | None = None
+        self._hold_start: dict[str, float] = {}
+        self._hold_last_fire: dict[str, float] = {}
+
+    @property
+    def scroll_axis(self) -> Literal["v", "h"] | None:
+        return self._scroll_axis
 
     def reset(self) -> None:
         self._smooth_x = None
@@ -93,7 +125,15 @@ class _GestureStateMachine:
         self._pinch_active = False
         self._mid_pinch_active = False
         self._palm_hold_start = None
-        self._last_two_finger_y = None
+        self.reset_scroll()
+        self._pen_down = False
+        self._pen_candidate_ts = None
+        self._hold_start.clear()
+
+    def reset_scroll(self) -> None:
+        self._last_two_finger_xy = None
+        self._scroll_axis = None
+        self._axis_accum = [0.0, 0.0]
 
     def smooth_pointer(self, nx: float, ny: float, smoothing_pct: int) -> tuple[float, float]:
         # Hold cursor steady briefly after a click so finger release doesn't drag icons or miss double-click
@@ -157,18 +197,87 @@ class _GestureStateMachine:
             return True, 1.0
         return False, progress
 
-    def compute_two_finger_scroll(self, mid_y: float) -> int:
+    def check_hold(self, key: str, active: bool, hold_s: float = 0.4, cooldown_s: float = 1.0) -> tuple[bool, float]:
+        """Generic hold-to-trigger with cooldown. Returns (fired, progress 0..1)."""
         now = time.perf_counter()
-        if self._last_two_finger_y is None:
-            self._last_two_finger_y = mid_y
-            return 0
-        dy = self._last_two_finger_y - mid_y  # positive when moving upward
-        self._last_two_finger_y = mid_y
-        if abs(dy) < 0.007 or (now - self._last_scroll_ts) < 0.06:
-            return 0
+        if not active:
+            self._hold_start.pop(key, None)
+            return False, 0.0
+        if now - self._hold_last_fire.get(key, 0.0) < cooldown_s:
+            return False, 0.0
+        start = self._hold_start.setdefault(key, now)
+        held = now - start
+        if held >= hold_s:
+            self._hold_last_fire[key] = now
+            self._hold_start.pop(key, None)
+            return True, 1.0
+        return False, max(0.05, held / hold_s)
+
+    def update_pen(self, is_pinched: bool, is_released: bool) -> bool:
+        """Pen-down hysteresis for Draw Mode: down after ~60ms of pinch, up once clearly released."""
+        now = time.perf_counter()
+        if self._pen_down:
+            if is_released:
+                self._pen_down = False
+                self._pen_candidate_ts = None
+        elif is_pinched:
+            if self._pen_candidate_ts is None:
+                self._pen_candidate_ts = now
+            elif now - self._pen_candidate_ts >= 0.06:
+                self._pen_down = True
+        else:
+            self._pen_candidate_ts = None
+        return self._pen_down
+
+    def release_pen(self) -> None:
+        self._pen_down = False
+        self._pen_candidate_ts = None
+
+    def compute_two_finger_scroll(self, mid_x: float, mid_y: float, hand_scale: float) -> tuple[int, int]:
+        """Return (vertical_ticks, horizontal_ticks).
+
+        The first ~2% of movement decides the axis (up/down vs left/right) and that axis stays
+        locked until the fingers rest for 0.5s, so vertical scrolling never drifts sideways.
+        Motion is boosted for small / far-away hands which move fewer pixels.
+        """
+        now = time.perf_counter()
+        if self._last_two_finger_xy is None:
+            self._last_two_finger_xy = (mid_x, mid_y)
+            self._scroll_axis = None
+            self._axis_accum = [0.0, 0.0]
+            self._last_scroll_motion_ts = now
+            return 0, 0
+
+        if (now - self._last_scroll_ts) < 0.06:
+            return 0, 0  # keep the old anchor so motion accumulates across throttled frames
+
+        lx, ly = self._last_two_finger_xy
+        boost = max(1.0, min(2.5, _REFERENCE_HAND_SCALE / max(0.02, hand_scale)))
+        dx = (mid_x - lx) * boost
+        dy = (ly - mid_y) * boost  # positive when moving upward
+        self._last_two_finger_xy = (mid_x, mid_y)
+
+        if abs(dx) < 0.004 and abs(dy) < 0.004:
+            if self._scroll_axis is not None and now - self._last_scroll_motion_ts > 0.5:
+                self._scroll_axis = None
+                self._axis_accum = [0.0, 0.0]
+            return 0, 0
+        self._last_scroll_motion_ts = now
+
+        if self._scroll_axis is None:
+            self._axis_accum[0] += abs(dx)
+            self._axis_accum[1] += abs(dy)
+            ax, ay = self._axis_accum
+            if max(ax, ay) < 0.02:
+                return 0, 0
+            self._scroll_axis = "h" if ax > ay * 1.25 else "v"
+
+        d = dy if self._scroll_axis == "v" else dx
+        if abs(d) < 0.007:
+            return 0, 0
         self._last_scroll_ts = now
-        ticks = int(max(-10, min(10, round(dy * 145))))
-        return ticks
+        ticks = int(max(-10, min(10, round(d * 145))))
+        return (ticks, 0) if self._scroll_axis == "v" else (0, ticks)
 
 
 class GestureEngine:
@@ -177,11 +286,22 @@ class GestureEngine:
     def __init__(self, model_path: Path | str | None = None) -> None:
         self._model_path = Path(model_path) if model_path else DEFAULT_MODEL_PATH
         self._detector = None
+        self._image_detector = None  # IMAGE-mode detector for zoomed small-hand crops
         self._mode: Literal["mediapipe", "opencv"] = "opencv"
         self._state = _GestureStateMachine()
         self._sensitivity: int = 75
         self._smoothing: int = 60
         self._last_ts_ms: int = 0
+
+        self._small_hand_boost: bool = True
+        self._draw_mode: bool = False
+        self._needs_reinit: bool = False
+        self._built_sensitivity: int = -1
+
+        # Last known hand location for zoomed re-detection: (cx, cy normalized, extent px)
+        self._last_hand_box: tuple[float, float, float] | None = None
+        self._last_hand_ts: float = 0.0
+        self._search_flip: int = 0
 
         self._init_backend()
 
@@ -197,9 +317,26 @@ class GestureEngine:
     def model_path(self) -> Path:
         return self._model_path
 
+    @property
+    def draw_mode(self) -> bool:
+        return self._draw_mode
+
     def update_tuning(self, sensitivity: int, smoothing: int) -> None:
         self._sensitivity = max(10, min(100, int(sensitivity)))
         self._smoothing = max(10, min(100, int(smoothing)))
+        if self._mode == "mediapipe" and abs(self._sensitivity - self._built_sensitivity) >= 5:
+            self._needs_reinit = True  # rebuilt on the camera thread before the next frame
+
+    def set_small_hand_boost(self, enabled: bool) -> None:
+        if enabled != self._small_hand_boost:
+            self._small_hand_boost = enabled
+            if self._mode == "mediapipe":
+                self._needs_reinit = True
+
+    def set_draw_mode(self, enabled: bool) -> None:
+        if enabled != self._draw_mode:
+            self._draw_mode = enabled
+            self._state.release_pen()
 
     def load_model(self, model_path: Path | str) -> bool:
         self.close()
@@ -207,7 +344,15 @@ class GestureEngine:
         self._init_backend()
         return self._mode == "mediapipe"
 
+    def _detection_confidence(self) -> float:
+        # Lower thresholds let the palm detector accept small / distant hands.
+        base = 0.85 - (self._sensitivity / 100.0) * 0.5  # sensitivity 75 -> 0.475
+        if self._small_hand_boost:
+            base -= 0.07
+        return max(0.25, min(0.8, base))
+
     def _init_backend(self) -> None:
+        self._needs_reinit = False
         if not self._model_path.exists():
             self._mode = "opencv"
             self._detector = None
@@ -215,31 +360,43 @@ class GestureEngine:
         try:
             from mediapipe.tasks.python import BaseOptions, vision
 
-            min_conf = max(0.35, min(0.85, 0.95 - (self._sensitivity / 100.0) * 0.45))
-            options = vision.HandLandmarkerOptions(
-                base_options=BaseOptions(model_asset_path=str(self._model_path)),
-                num_hands=1,
-                min_hand_detection_confidence=min_conf,
-                min_hand_presence_confidence=min_conf,
-                min_tracking_confidence=0.45,
-                running_mode=vision.RunningMode.VIDEO,
-            )
-            self._detector = vision.HandLandmarker.create_from_options(options)
+            min_conf = self._detection_confidence()
+
+            def _make(mode):
+                return vision.HandLandmarker.create_from_options(
+                    vision.HandLandmarkerOptions(
+                        base_options=BaseOptions(model_asset_path=str(self._model_path)),
+                        num_hands=1,
+                        min_hand_detection_confidence=min_conf,
+                        min_hand_presence_confidence=min_conf,
+                        min_tracking_confidence=0.4 if self._small_hand_boost else 0.45,
+                        running_mode=mode,
+                    )
+                )
+
+            self._detector = _make(vision.RunningMode.VIDEO)
+            self._image_detector = _make(vision.RunningMode.IMAGE) if self._small_hand_boost else None
+            self._built_sensitivity = self._sensitivity
             self._mode = "mediapipe"
         except Exception:
-            self._detector = None
+            self.close()
             self._mode = "opencv"
 
     def close(self) -> None:
-        if self._detector is not None:
-            try:
-                self._detector.close()
-            except Exception:
-                pass
-            self._detector = None
+        for attr in ("_detector", "_image_detector"):
+            det = getattr(self, attr)
+            if det is not None:
+                try:
+                    det.close()
+                except Exception:
+                    pass
+                setattr(self, attr, None)
 
     def process_frame(self, rgb_frame: np.ndarray) -> HandTrackingResult:
         """Analyze an RGB video frame and return landmarks + recognized gesture."""
+        if self._needs_reinit:
+            self.close()
+            self._init_backend()
         if self._mode == "mediapipe" and self._detector is not None:
             return self._process_mediapipe(rgb_frame)
         return self._process_opencv(rgb_frame)
@@ -248,32 +405,82 @@ class GestureEngine:
     # Engine 1: MediaPipe Tasks HandLandmarker (21-point neural model)
     # ------------------------------------------------------------------
 
+    def _detect_zoomed(self, rgb_frame: np.ndarray):
+        """Re-run detection on a zoomed crop so small / far hands become big enough to detect."""
+        import mediapipe as mp
+
+        if self._image_detector is None:
+            return None, None
+        h, w = rgb_frame.shape[:2]
+        short = min(h, w)
+        now = time.perf_counter()
+
+        if self._last_hand_box is not None and now - self._last_hand_ts < 1.2:
+            # Track: square crop ~3x the hand size around where it was last seen
+            cx, cy, ext = self._last_hand_box
+            side = int(max(short * 0.32, min(short, ext * 3.2)))
+            x0 = int(min(max(0, cx * w - side / 2), w - side))
+            y0 = int(min(max(0, cy * h - side / 2), h - side))
+            crop = (x0, y0, side, side)
+        else:
+            # Search: alternate overlapping left / right 60% strips (~1.7x zoom on 16:9 webcams)
+            self._search_flip ^= 1
+            cw = int(w * 0.6)
+            crop = (0 if self._search_flip else w - cw, 0, cw, h)
+
+        x0, y0, cw, ch = crop
+        sub = np.ascontiguousarray(rgb_frame[y0:y0 + ch, x0:x0 + cw])
+        det = self._image_detector.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=sub))
+        if not det.hand_landmarks:
+            return None, None
+        pts = [((x0 + float(lm.x) * cw) / w, (y0 + float(lm.y) * ch) / h) for lm in det.hand_landmarks[0]]
+        return pts, det.handedness
+
+    def _remember_hand(self, pts: list[tuple[float, float]], w: int, h: int) -> None:
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        ext = max((max(xs) - min(xs)) * w, (max(ys) - min(ys)) * h)
+        self._last_hand_box = ((min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2, ext)
+        self._last_hand_ts = time.perf_counter()
+
     def _process_mediapipe(self, rgb_frame: np.ndarray) -> HandTrackingResult:
         import mediapipe as mp
 
-        res = HandTrackingResult(engine_name=self.engine_name)
+        res = HandTrackingResult(engine_name=self.engine_name, draw_mode=self._draw_mode)
         ts_ms = int(time.perf_counter() * 1000)
         if ts_ms <= self._last_ts_ms:
             ts_ms = self._last_ts_ms + 1
         self._last_ts_ms = ts_ms
 
+        h, w = rgb_frame.shape[:2]
         mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
         detection = self._detector.detect_for_video(mp_image, ts_ms)
-        if not detection.hand_landmarks:
+
+        pts: list[tuple[float, float]] | None = None
+        handedness = None
+        if detection.hand_landmarks:
+            pts = [(float(lm.x), float(lm.y)) for lm in detection.hand_landmarks[0]]
+            handedness = detection.handedness
+        elif self._small_hand_boost:
+            pts, handedness = self._detect_zoomed(rgb_frame)
+            res.zoom_assisted = pts is not None
+
+        if not pts:
             self._state.reset()
             return res
 
-        pts = [(float(lm.x), float(lm.y)) for lm in detection.hand_landmarks[0]]
+        self._remember_hand(pts, w, h)
         res.hand_present = True
         res.landmarks = pts
 
         conf = 0.95
-        if detection.handedness and detection.handedness[0]:
-            conf = float(detection.handedness[0][0].score)
+        if handedness and handedness[0]:
+            conf = float(handedness[0][0].score)
 
         wrist = pts[0]
         middle_mcp = pts[9]
-        hand_scale = max(0.05, _dist(wrist, middle_mcp))
+        # Small floor only guards against division by zero; a larger floor made small hands look pinched
+        hand_scale = max(0.012, _dist(wrist, middle_mcp))
 
         # Check which fingers are extended (distance-from-wrist geometry works at any hand tilt)
         index_up = _dist(pts[8], wrist) > _dist(pts[6], wrist) * 1.12
@@ -293,7 +500,14 @@ class GestureEngine:
 
         is_open_palm = (not is_pinched) and (not is_mid_pinched) and index_up and middle_up and ring_up and pinky_up and thumb_open
         is_two_fingers = (not is_pinched) and (not is_mid_pinched) and index_up and middle_up and not ring_up and not pinky_up
+        is_three_fingers = (not is_pinched) and index_up and middle_up and ring_up and not pinky_up
         is_index_only = (not is_pinched) and (not is_mid_pinched) and index_up and not middle_up and not ring_up and not pinky_up
+
+        if self._draw_mode:
+            return self._classify_draw(
+                res, pts, conf, hand_scale, is_pinched, is_released,
+                is_open_palm, is_two_fingers, is_three_fingers,
+            )
 
         # Priority 1: Thumb + Index Pinch (single click, or quick double-pinch -> double-click to open folders!)
         pinch_evt = self._state.check_pinch(is_pinched, is_released)
@@ -307,7 +521,7 @@ class GestureEngine:
                 res.gesture_label = "Thumb + Index Pinch"
                 res.discrete_trigger = pinch_evt == "click"
             res.confidence = conf
-            self._state._last_two_finger_y = None
+            self._state.reset_scroll()
             self._state.check_open_palm_toggle(False)
             return res
 
@@ -318,7 +532,7 @@ class GestureEngine:
             res.gesture_label = "Thumb + Middle Double-Click"
             res.confidence = conf
             res.discrete_trigger = mid_dbl
-            self._state._last_two_finger_y = None
+            self._state.reset_scroll()
             self._state.check_open_palm_toggle(False)
             return res
 
@@ -330,21 +544,17 @@ class GestureEngine:
             res.confidence = conf
             res.discrete_trigger = toggled
             res.palm_hold_progress = hold_prog
-            self._state._last_two_finger_y = None
+            self._state.reset_scroll()
             return res
         self._state.check_open_palm_toggle(False)
 
-        # Priority 3: Two Fingers Upward / Downward (Scroll)
+        # Priority 3: Two Fingers — up/down scroll or sideways (left/right) scroll
         if is_two_fingers:
+            mid_x = (pts[8][0] + pts[12][0]) * 0.5
             mid_y = (pts[8][1] + pts[12][1]) * 0.5
-            delta = self._state.compute_two_finger_scroll(mid_y)
-            res.gesture_id = "g_two_fingers_up"
-            res.gesture_label = "Two Fingers Scroll"
-            res.confidence = conf
-            res.scroll_delta = delta
-            res.discrete_trigger = delta != 0
+            self._fill_two_finger_scroll(res, mid_x, mid_y, hand_scale, conf)
             return res
-        self._state._last_two_finger_y = None
+        self._state.reset_scroll()
 
         # Priority 4: Index Finger (Move Mouse Cursor)
         if is_index_only:
@@ -359,12 +569,88 @@ class GestureEngine:
 
         return res
 
+    def _fill_two_finger_scroll(
+        self, res: HandTrackingResult, mid_x: float, mid_y: float, hand_scale: float, conf: float
+    ) -> None:
+        v_ticks, h_ticks = self._state.compute_two_finger_scroll(mid_x, mid_y, hand_scale)
+        res.confidence = conf
+        if self._state.scroll_axis == "h":
+            res.gesture_id = "g_two_fingers_side"
+            res.gesture_label = "Two Fingers Swipe ←→"
+            res.hscroll_delta = h_ticks
+            res.discrete_trigger = h_ticks != 0
+        else:
+            res.gesture_id = "g_two_fingers_up"
+            res.gesture_label = "Two Fingers Scroll"
+            res.scroll_delta = v_ticks
+            res.discrete_trigger = v_ticks != 0
+
+    def _classify_draw(
+        self,
+        res: HandTrackingResult,
+        pts: list[tuple[float, float]],
+        conf: float,
+        hand_scale: float,
+        is_pinched: bool,
+        is_released: bool,
+        is_open_palm: bool,
+        is_two_fingers: bool,
+        is_three_fingers: bool,
+    ) -> HandTrackingResult:
+        """Draw Mode gestures: hover, pinch-and-hold to draw, three-finger hold to undo."""
+        res.confidence = conf
+        pen = self._state.update_pen(is_pinched, is_released)
+
+        if not pen:
+            # Open Palm keeps working as the safety pause
+            if is_open_palm:
+                toggled, hold_prog = self._state.check_open_palm_toggle(True)
+                res.gesture_id = "g_open_palm"
+                res.gesture_label = "Open Palm"
+                res.discrete_trigger = toggled
+                res.palm_hold_progress = hold_prog
+                self._state.reset_scroll()
+                self._state.check_hold("undo", False)
+                return res
+            self._state.check_open_palm_toggle(False)
+
+            # Three fingers held ~0.4s -> Undo last stroke
+            fired, prog = self._state.check_hold("undo", is_three_fingers, hold_s=0.4, cooldown_s=0.9)
+            if is_three_fingers:
+                res.gesture_id = "g_draw_undo"
+                res.gesture_label = "Three Fingers → Undo"
+                res.discrete_trigger = fired
+                res.hold_progress = prog
+                self._state.reset_scroll()
+                return res
+
+            # Two fingers still scroll / pan the canvas
+            if is_two_fingers:
+                mid_x = (pts[8][0] + pts[12][0]) * 0.5
+                mid_y = (pts[8][1] + pts[12][1]) * 0.5
+                self._fill_two_finger_scroll(res, mid_x, mid_y, hand_scale, conf)
+                return res
+        self._state.reset_scroll()
+        self._state.check_hold("undo", False)
+
+        # Pointer follows the index knuckle: it barely moves while fingertips pinch together,
+        # so pen-down / pen-up never leaves a hook at the start or end of a stroke.
+        anchor = ((pts[5][0] * 2 + pts[8][0]) / 3, (pts[5][1] * 2 + pts[8][1]) / 3)
+        res.pointer_xy = self._state.smooth_pointer(anchor[0], anchor[1], self._smoothing)
+        if pen:
+            res.gesture_id = "g_draw_pen"
+            res.gesture_label = "Pinch → Drawing"
+        else:
+            res.gesture_id = "g_draw_hover"
+            res.gesture_label = "Pen Up (Hover)"
+        return res
+
     # ------------------------------------------------------------------
     # Engine 2: Built-In OpenCV Local Hand Contour & Fingertip Tracker
     # ------------------------------------------------------------------
 
     def _process_opencv(self, rgb_frame: np.ndarray) -> HandTrackingResult:
-        res = HandTrackingResult(engine_name=self.engine_name)
+        res = HandTrackingResult(engine_name=self.engine_name, draw_mode=self._draw_mode)
         h, w = rgb_frame.shape[:2]
         if h < 40 or w < 40:
             return res
@@ -384,7 +670,8 @@ class GestureEngine:
         mask = cv2.bitwise_and(mask_ycrcb, mask_hsv)
 
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel, iterations=2)
+        # Fewer opening passes when boosting so thin small-hand fingers are not eroded away
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel, iterations=1 if self._small_hand_boost else 2)
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=2)
 
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -394,7 +681,11 @@ class GestureEngine:
 
         largest = max(contours, key=cv2.contourArea)
         area = cv2.contourArea(largest)
-        min_area = (proc_w * proc_h) * max(0.015, 0.045 - (self._sensitivity / 100.0) * 0.025)
+        if self._small_hand_boost:
+            min_frac = max(0.005, 0.02 - (self._sensitivity / 100.0) * 0.012)
+        else:
+            min_frac = max(0.015, 0.045 - (self._sensitivity / 100.0) * 0.025)
+        min_area = (proc_w * proc_h) * min_frac
         if area < min_area:
             self._state.reset()
             return res
@@ -406,7 +697,8 @@ class GestureEngine:
         res.contour_points = [(float(pt[0][0]) / proc_w, float(pt[0][1]) / proc_h) for pt in approx]
 
         x, y, bw, bh = cv2.boundingRect(largest)
-        if bw < 20 or bh < 20:
+        min_side = 12 if self._small_hand_boost else 20
+        if bw < min_side or bh < min_side:
             return res
 
         # Center of mass
@@ -450,10 +742,11 @@ class GestureEngine:
         except cv2.error:
             pass
 
-        # Deduplicate nearby fingertips
+        # Deduplicate nearby fingertips (closer spacing allowed for small hands)
+        merge_dist = 0.035 if self._small_hand_boost else 0.055
         merged_tips: list[tuple[float, float]] = []
         for tip in fingertip_pts:
-            if all(_dist(tip, existing) > 0.055 for existing in merged_tips):
+            if all(_dist(tip, existing) > merge_dist for existing in merged_tips):
                 merged_tips.append(tip)
 
         # Highest contour point (primary index fingertip)
@@ -477,7 +770,7 @@ class GestureEngine:
             res.confidence = 0.88
             res.discrete_trigger = toggled
             res.palm_hold_progress = hold_prog
-            self._state._last_two_finger_y = None
+            self._state.reset_scroll()
             return res
         self._state.check_open_palm_toggle(False)
 
@@ -490,20 +783,18 @@ class GestureEngine:
             res.gesture_label = "Double-Click (Open)" if pinch_evt == "double_click" else "Thumb + Index Pinch"
             res.confidence = 0.84
             res.discrete_trigger = bool(pinch_evt)
-            self._state._last_two_finger_y = None
+            self._state.reset_scroll()
             return res
 
-        # Priority 3: Two Fingers Upward (Scroll)
+        # Priority 3: Two Fingers (Scroll up/down or swipe left/right)
         if finger_count == 2:
-            mid_y = sum(p[1] for p in merged_tips[:2]) / max(1, len(merged_tips[:2]))
-            delta = self._state.compute_two_finger_scroll(mid_y)
-            res.gesture_id = "g_two_fingers_up"
-            res.gesture_label = "Two Fingers Scroll"
-            res.confidence = 0.86
-            res.scroll_delta = delta
-            res.discrete_trigger = delta != 0
+            tips = merged_tips[:2]
+            mid_x = sum(p[0] for p in tips) / max(1, len(tips))
+            mid_y = sum(p[1] for p in tips) / max(1, len(tips))
+            hand_scale = max(0.02, (bh / proc_h) * 0.45)
+            self._fill_two_finger_scroll(res, mid_x, mid_y, hand_scale, 0.86)
             return res
-        self._state._last_two_finger_y = None
+        self._state.reset_scroll()
 
         # Priority 4: Index Finger (Move Mouse Cursor)
         if finger_count == 1:

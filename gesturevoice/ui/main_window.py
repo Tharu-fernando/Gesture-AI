@@ -89,6 +89,7 @@ class MainWindow(QMainWindow):
         controller.settings_changed.connect(self._on_settings_changed)
         controller.mappings_changed.connect(self._restart_voice_worker_if_running)
         controller.hud_mode_requested.connect(self._switch_hud_mode)
+        controller.draw_mode_changed.connect(self._on_draw_mode_changed)
 
         self._setup_demo_shortcuts()
         self._select_page(0)
@@ -357,6 +358,8 @@ class MainWindow(QMainWindow):
             sensitivity=s.gesture_sensitivity,
             smoothing=s.cursor_smoothing,
             model_path=s.mediapipe_model_path or None,
+            small_hand_boost=s.small_hand_boost,
+            draw_mode=self.controller.draw_mode_active,
             parent=self,
         )
         self.camera_worker.frame_ready.connect(self.dashboard_view.camera_card.on_frame_ready)
@@ -376,6 +379,10 @@ class MainWindow(QMainWindow):
         else:
             self._stop_camera()
             self.controller.update_camera_status("Camera Off", False)
+
+    def _on_draw_mode_changed(self, active: bool) -> None:
+        if self.camera_worker is not None:
+            self.camera_worker.set_draw_mode(active)
 
     def _on_gesture_enabled_changed(self, enabled: bool) -> None:
         if self.camera_worker is not None:
@@ -434,6 +441,7 @@ class MainWindow(QMainWindow):
         if self.camera_worker is not None:
             self.camera_worker.set_mirror(settings.mirror_camera)
             self.camera_worker.set_tuning(settings.gesture_sensitivity, settings.cursor_smoothing)
+            self.camera_worker.set_small_hand_boost(settings.small_hand_boost)
             if settings.mediapipe_model_path != self._active_model_path and settings.mediapipe_model_path:
                 self._active_model_path = settings.mediapipe_model_path
                 self.camera_worker.request_model_reload(settings.mediapipe_model_path)
