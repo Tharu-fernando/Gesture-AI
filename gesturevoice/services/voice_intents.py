@@ -11,7 +11,21 @@ import re
 from dataclasses import dataclass
 from typing import Literal
 
-IntentKind = Literal["search", "open_site", "browser", "edit"]
+IntentKind = Literal["search", "open_site", "browser", "edit", "ai_ask"]
+
+# AI assistants that accept a question in the URL and answer it straight away
+AI_ASSISTANTS: dict[str, tuple[str, str]] = {
+    "chatgpt": ("ChatGPT", "https://chatgpt.com/?q={q}"),
+    "claude": ("Claude", "https://claude.ai/new?q={q}"),
+    "perplexity": ("Perplexity", "https://www.perplexity.ai/search?q={q}"),
+    "copilot": ("Copilot", "https://copilot.microsoft.com/?q={q}"),
+}
+_AI_NAMES = "|".join(AI_ASSISTANTS)
+
+# Common speech-to-text spellings of "ChatGPT"
+_CHATGPT_VARIANTS = re.compile(
+    r"\b(?:chat|chad|chap|chart|charge|jet|chatty|check)\s*-?\s*(?:g\s*p\s*t|gbt|gpd|gpt|bt|pt|cpt|gtp)\b|\bchatgbt\b|\bchatgpd\b"
+)
 
 # Spoken website name -> (display name, URL)
 WEBSITES: dict[str, tuple[str, str]] = {
@@ -158,7 +172,10 @@ class VoiceIntent:
 
 def normalize(text: str) -> str:
     low = text.lower().strip()
+    low = low.replace("’", "'")
     low = re.sub(r"[\"“”!?,]+", " ", low)
+    low = _CHATGPT_VARIANTS.sub("chatgpt", low)
+    low = re.sub(r"\bco-?pilot\b", "copilot", low)
     low = re.sub(r"\s+", " ", low).strip(" .")
     low = _FILLER_PREFIX.sub("", low)
     low = _FILLER_SUFFIX.sub("", low)
@@ -188,11 +205,38 @@ def _domain_from_speech(name: str) -> str | None:
     return None
 
 
-def parse_voice_intent(text: str, default_engine: str = "Google") -> VoiceIntent | None:
-    """Return a structured intent for web / browser / edit speech, or None if not recognized."""
+def _ai_intent(assistant_key: str, question: str) -> VoiceIntent | None:
+    question = question.strip(" .:-")
+    question = re.sub(r"^(?:to|about|for|whether|if|that)\s+", "", question)
+    if len(question) < 2:
+        return None
+    name, tmpl = AI_ASSISTANTS[assistant_key]
+    return VoiceIntent(kind="ai_ask", url=tmpl.format(q=_quote(question)), query=question, engine=name,
+                       label=f'Asked {name}: "{question}"')
+
+
+def parse_voice_intent(
+    text: str, default_engine: str = "Google", default_ai: str = "ChatGPT"
+) -> VoiceIntent | None:
+    """Return a structured intent for web / browser / edit / AI speech, or None if not recognized."""
     t = normalize(text)
     if not t:
         return None
+
+    # --- AI assistant questions ---
+    # "ask chatgpt what's the weather today" / "chatgpt, write a poem about rain"
+    m = re.match(rf"^(?:ask|tell|use)?\s*({_AI_NAMES})\s*(?:to\s+|about\s+|for\s+|and\s+)?(.+)$", t)
+    if m and not re.match(rf"^(?:open|go to|launch|visit)\b", t):
+        return _ai_intent(m.group(1), m.group(2))
+    # "tell me today's weather using chatgpt" / "write an email with claude"
+    m = re.match(rf"^(.+?)\s+(?:using|with|on|in|via|from|through|by)\s+({_AI_NAMES})$", t)
+    if m:
+        return _ai_intent(m.group(2), m.group(1))
+    # "ask ai ..." / "ask the assistant ..." -> default assistant from Settings
+    m = re.match(r"^ask\s+(?:the\s+)?(?:ai|assistant|a i)\s+(.+)$", t)
+    if m:
+        key = default_ai.strip().lower()
+        return _ai_intent(key if key in AI_ASSISTANTS else "chatgpt", m.group(1))
 
     # --- Exact browser navigation & editing phrases ---
     if t in BROWSER_COMMANDS:
@@ -265,3 +309,55 @@ def grammar_phrases(include_sites: bool = True, include_browser: bool = True, in
     if include_edit:
         phrases.extend(p.capitalize() for p in EDIT_COMMANDS)
     return [p for p in phrases if len(p.split()) >= 2]
+
+
+# ---------------------------------------------------------------------------
+# Catch-all: anything that is not a known command becomes a web search / app launch
+# ---------------------------------------------------------------------------
+
+# Short utterances the mic picks up in normal conversation - never worth opening a browser tab for
+_FILLER_PHRASES = {
+    "ok", "okay", "yes", "yeah", "yep", "no", "nope", "hmm", "hm", "um", "uh", "uh huh", "ah", "oh",
+    "hello", "hi", "hey", "bye", "goodbye", "thanks", "thank you", "thank you very much", "sorry",
+    "what", "huh", "right", "alright", "all right", "cool", "nice", "wow", "good", "great", "fine",
+    "wait", "one second", "hold on", "test", "testing", "mic test",
+    # half-heard command words: on their own they are almost always a clipped command, not a search
+    "take", "open", "play", "search", "find", "show", "go", "launch", "start", "close", "click",
+    "the", "a", "and", "so", "well", "please", "now", "again", "music", "screenshot", "chrome",
+}
+
+_OPEN_APP_RE = re.compile(r"^(?:open|launch|start|run)\s+(?:the\s+|my\s+)?(.+?)(?:\s+(?:app|application|program))?$")
+
+_QUESTION_START = re.compile(
+    r"^(?:what|what's|whats|who|who's|when|where|where's|why|how|how's|which|is|are|was|were|will|"
+    r"can|could|should|do|does|did|tell me|explain|define|weather|today's|todays|current|latest)\b"
+)
+
+
+def is_filler(text: str) -> bool:
+    t = normalize(text)
+    return not t or t in _FILLER_PHRASES or len(re.sub(r"[^a-z0-9]", "", t)) < 3
+
+
+def parse_open_app(text: str) -> str | None:
+    """'open spotify' / 'launch the calculator app' -> 'spotify' / 'calculator'."""
+    m = _OPEN_APP_RE.match(normalize(text))
+    return m.group(1).strip() if m else None
+
+
+def looks_like_question(text: str) -> bool:
+    """True for information requests that deserve a spoken answer ("today's weather", "who is ...")."""
+    t = normalize(text)
+    return bool(_QUESTION_START.match(t)) or "weather" in t or t.endswith("?")
+
+
+def catch_all_search(text: str, default_engine: str = "Google", city: str = "") -> VoiceIntent:
+    """Turn any unrecognized phrase into a web search (adds your city to weather/local questions)."""
+    query = normalize(text)
+    query = re.sub(r"^(?:show me|show|give me|i want to know|i want|i need|let me see)\s+", "", query) or normalize(text)
+    if city.strip() and re.search(r"\b(weather|temperature|forecast|rain|near me|nearby)\b", query):
+        if city.strip().lower() not in query:
+            query = query.replace("near me", "").strip() + f" in {city.strip()}"
+    tmpl = SEARCH_ENGINES.get(default_engine, SEARCH_ENGINES["Google"])
+    return VoiceIntent(kind="search", url=tmpl.format(q=_quote(query)), query=query, engine=default_engine,
+                       label=f'Searched {default_engine} for "{query}"')

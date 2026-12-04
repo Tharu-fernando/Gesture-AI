@@ -8,3 +8,4 @@ pyautogui>=0.9.54
 Pillow>=10.0.0
 pynput>=1.7.7
 truststore>=0.10.0
+anthropic>=2.17.0

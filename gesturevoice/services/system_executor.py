@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import ctypes
+import math
 import os
+import re
 import platform
 import shutil
 import subprocess
+import threading
 import time
 import webbrowser
 from datetime import datetime
@@ -120,6 +123,84 @@ def _foreground_window_info() -> tuple[str, str]:
     return title, exe
 
 
+class _POINT(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+
+class _CursorGlide:
+    """Moves the real cursor toward the latest hand target at ~144 Hz.
+
+    The camera only delivers ~30 hand positions per second; jumping straight to each one looks
+    steppy on a 60-144 Hz display. This thread glides between targets with a ~18 ms time constant,
+    and goes idle (leaving the physical mouse alone) once targets stop arriving.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._target: tuple[float, float] | None = None
+        self._drag = False
+        self._cur: tuple[float, float] | None = None
+        self._last_update = 0.0
+        self._last_px: tuple[int, int] | None = None
+        self._screen = (1920, 1080)
+        self._thread = threading.Thread(target=self._run, name="CursorGlide", daemon=True)
+        self._thread.start()
+
+    def set_screen(self, w: int, h: int) -> None:
+        self._screen = (w, h)
+
+    def set_target(self, x: int, y: int, drag: bool) -> None:
+        with self._lock:
+            self._target = (float(x), float(y))
+            self._drag = drag
+            self._last_update = time.perf_counter()
+
+    def snap(self) -> None:
+        """Jump to the target immediately (used right before pen-down / clicks)."""
+        with self._lock:
+            if self._target is None:
+                return
+            self._cur = self._target
+            self._apply(int(round(self._cur[0])), int(round(self._cur[1])), self._drag)
+
+    def _apply(self, x: int, y: int, drag: bool) -> None:
+        if (x, y) == self._last_px:
+            return
+        self._last_px = (x, y)
+        if drag:
+            w, h = self._screen
+            _win32_mouse_flag(
+                _MOUSEEVENTF_MOVE | _MOUSEEVENTF_ABSOLUTE,
+                int(x * 65535 / max(1, w - 1)),
+                int(y * 65535 / max(1, h - 1)),
+            )
+        else:
+            ctypes.windll.user32.SetCursorPos(x, y)
+
+    def _run(self) -> None:
+        tau = 0.018
+        last = time.perf_counter()
+        while True:
+            time.sleep(1.0 / 144.0)
+            now = time.perf_counter()
+            dt = now - last
+            last = now
+            with self._lock:
+                if self._target is None or now - self._last_update > 0.25:
+                    self._cur = None  # idle: hand control stopped, leave the mouse alone
+                    self._last_px = None
+                    continue
+                if self._cur is None:
+                    pt = _POINT()
+                    ctypes.windll.user32.GetCursorPos(ctypes.byref(pt))
+                    self._cur = (float(pt.x), float(pt.y))
+                k = 1.0 - math.exp(-dt / tau)
+                cx = self._cur[0] + (self._target[0] - self._cur[0]) * k
+                cy = self._cur[1] + (self._target[1] - self._cur[1]) * k
+                self._cur = (cx, cy)
+                self._apply(int(round(cx)), int(round(cy)), self._drag)
+
+
 class SystemExecutor:
     """Executes real mouse, scroll, screenshot, application, and media commands on the computer."""
 
@@ -129,6 +210,9 @@ class SystemExecutor:
         self._screenshot_dir = Path.home() / "Pictures" / "GestureVoice Screenshots"
         self._music_triggered = False
         self._pen_down = False
+        self._glide = _CursorGlide() if self._is_windows else None
+        if self._glide is not None:
+            self._glide.set_screen(self._screen_w, self._screen_h)
 
     @property
     def pen_down(self) -> bool:
@@ -136,6 +220,8 @@ class SystemExecutor:
 
     def refresh_screen_size(self) -> tuple[int, int]:
         self._screen_w, self._screen_h = pyautogui.size()
+        if self._glide is not None:
+            self._glide.set_screen(self._screen_w, self._screen_h)
         return self._screen_w, self._screen_h
 
     # ------------------------------------------------------------------
@@ -146,14 +232,16 @@ class SystemExecutor:
         """Move the OS mouse cursor to normalized screen coordinates (0..1, 0..1)."""
         x = max(1, min(self._screen_w - 2, int(nx * self._screen_w)))
         y = max(1, min(self._screen_h - 2, int(ny * self._screen_h)))
-        if self._is_windows:
-            ctypes.windll.user32.SetCursorPos(x, y)
+        if self._glide is not None:
+            self._glide.set_target(x, y, drag=False)
         else:
             pyautogui.moveTo(x, y, _pause=False)
         return x, y
 
     def click_mouse(self) -> str:
         """Perform a crisp native left click (works reliably on Desktop & File Explorer)."""
+        if self._glide is not None:
+            self._glide.snap()
         if self._is_windows:
             _win32_mouse_flag(_MOUSEEVENTF_LEFTDOWN)
             time.sleep(0.035)
@@ -164,6 +252,8 @@ class SystemExecutor:
 
     def double_click_mouse(self) -> str:
         """Perform a clean native double-click to open Desktop icons & File Explorer folders."""
+        if self._glide is not None:
+            self._glide.snap()
         if self._is_windows:
             for idx in range(2):
                 _win32_mouse_flag(_MOUSEEVENTF_LEFTDOWN)
@@ -202,10 +292,8 @@ class SystemExecutor:
         """Move the cursor with a real mouse-move input event so held-button drags paint strokes."""
         x = max(1, min(self._screen_w - 2, int(nx * self._screen_w)))
         y = max(1, min(self._screen_h - 2, int(ny * self._screen_h)))
-        if self._is_windows:
-            ax = int(x * 65535 / max(1, self._screen_w - 1))
-            ay = int(y * 65535 / max(1, self._screen_h - 1))
-            _win32_mouse_flag(_MOUSEEVENTF_MOVE | _MOUSEEVENTF_ABSOLUTE, ax, ay)
+        if self._glide is not None:
+            self._glide.set_target(x, y, drag=True)
         else:
             pyautogui.moveTo(x, y, _pause=False)
         return x, y
@@ -214,6 +302,8 @@ class SystemExecutor:
         if self._pen_down:
             return ""
         self._pen_down = True
+        if self._glide is not None:
+            self._glide.snap()  # press exactly where the pen is, no stroke tail
         if self._is_windows:
             _win32_mouse_flag(_MOUSEEVENTF_LEFTDOWN)
         else:
@@ -290,14 +380,129 @@ class SystemExecutor:
                 return str(c)
         return None
 
-    def open_url(self, url: str, browser: str = "System default") -> str:
-        """Open a URL in the chosen browser (falls back to the system default browser)."""
+    def open_url(self, url: str, browser: str = "System default", submit_when_title: str = "") -> str:
+        """Open a URL in the chosen browser (falls back to the system default browser).
+
+        submit_when_title: for AI chat pages that may only pre-fill the question box, press Enter
+        once a window whose title contains this text is in front and has had time to load.
+        """
         exe = self._browser_exe(browser)
         if exe:
             subprocess.Popen([exe, url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            return f"Opened in {browser}"
-        webbrowser.open(url, new=2)
-        return "Opened in default browser"
+            where = f"in {browser}"
+        else:
+            webbrowser.open(url, new=2)
+            where = "in default browser"
+        if submit_when_title and self._is_windows:
+            threading.Thread(
+                target=self._submit_when_ready, args=(submit_when_title.lower(),), daemon=True
+            ).start()
+        return f"Opened {where}"
+
+    def _submit_when_ready(self, title_part: str, timeout: float = 15.0) -> None:
+        deadline = time.perf_counter() + timeout
+        while time.perf_counter() < deadline:
+            time.sleep(0.5)
+            try:
+                title, _ = _foreground_window_info()
+            except Exception:
+                return
+            if title_part in title.lower():
+                time.sleep(2.5)  # let the chat composer finish loading and pre-fill the question
+                try:
+                    title, _ = _foreground_window_info()
+                except Exception:
+                    return
+                if title_part in title.lower():  # still the AI chat window in front -> safe to submit
+                    pyautogui.press("enter", _pause=False)
+                return
+
+    # Built-in Windows apps that have no Start-menu shortcut file
+    _SHELL_APPS: dict[str, str] = {
+        "settings": "ms-settings:",
+        "windows settings": "ms-settings:",
+        "calculator": "calc.exe",
+        "camera": "microsoft.windows.camera:",
+        "microsoft store": "ms-windows-store:",
+        "store": "ms-windows-store:",
+        "file explorer": "explorer.exe",
+        "explorer": "explorer.exe",
+        "files": "explorer.exe",
+        "my files": "explorer.exe",
+        "task manager": "taskmgr.exe",
+        "notepad": "notepad.exe",
+        "paint": "mspaint.exe",
+        "command prompt": "cmd.exe",
+        "cmd": "cmd.exe",
+        "control panel": "control.exe",
+        "photos": "ms-photos:",
+        "clock": "ms-clock:",
+        "alarms": "ms-clock:",
+        "mail": "outlookmail:",
+        "calendar": "outlookcal:",
+        "maps": "bingmaps:",
+        "snipping tool": "ms-screenclip:",
+    }
+
+    def _start_menu_shortcuts(self) -> list[Path]:
+        if getattr(self, "_shortcut_cache", None) is None:
+            roots = [
+                Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+                Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+            ]
+            found: list[Path] = []
+            for root in roots:
+                if root.is_dir():
+                    found.extend(p for p in root.rglob("*.lnk") if "uninstall" not in p.stem.lower())
+            self._shortcut_cache = found
+        return self._shortcut_cache
+
+    def open_app(self, name: str, exact_only: bool = False) -> str | None:
+        """Launch an installed app by spoken name via its Start-menu shortcut. None if not found.
+
+        exact_only: only launch when the name matches a shortcut exactly (used before website
+        handling, so "open google" still opens google.com rather than "Google Chrome")."""
+        if not self._is_windows:
+            return None
+        key = re.sub(r"[^a-z0-9+ ]", "", name.lower()).strip()
+        if not key:
+            return None
+        if key in self._SHELL_APPS:
+            target = self._SHELL_APPS[key]
+            try:
+                if target.endswith(".exe"):
+                    subprocess.Popen([target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                else:
+                    os.startfile(target)
+                return f"Opened {name.title()}"
+            except OSError:
+                pass
+
+        compact = key.replace(" ", "")
+        best: tuple[int, Path] | None = None
+        for lnk in self._start_menu_shortcuts():
+            stem = re.sub(r"[^a-z0-9+ ]", "", lnk.stem.lower())
+            stem_c = stem.replace(" ", "")
+            if stem == key or stem_c == compact:
+                score = 0
+            elif stem.startswith(key) or stem_c.startswith(compact):
+                score = 1
+            elif re.search(rf"\b{re.escape(key)}\b", stem):
+                score = 2
+            else:
+                continue
+            if exact_only and score > 0:
+                continue
+            cand = (score * 1000 + len(stem), lnk)
+            if best is None or cand[0] < best[0]:
+                best = cand
+        if best is None:
+            return None
+        try:
+            os.startfile(str(best[1]))
+            return f"Opened {best[1].stem}"
+        except OSError:
+            return None
 
     def browser_action(self, action: str) -> str:
         entry = _BROWSER_HOTKEYS.get(action)

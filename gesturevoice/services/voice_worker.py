@@ -21,8 +21,12 @@ import tempfile
 import threading
 import wave
 
+import re
+
 import numpy as np
 from PySide6.QtCore import QThread, Signal
+
+from gesturevoice.services.voice_intents import normalize, parse_voice_intent
 
 LANGUAGE_MAP = {
     "English (US)": "en-US",
@@ -230,24 +234,40 @@ def _select_best_input_device(sd) -> tuple[int | None, str, int, str]:
         return None, "No Microphone", 16000, ""
 
 
+def _resample(audio: np.ndarray, source_sr: int, target_sr: int) -> np.ndarray:
+    """Band-limited resample: windowed-sinc low-pass first, so 48 kHz -> 16 kHz does not alias
+    hiss into the speech band (plain decimation smears 's', 'f', 't' sounds and hurts accuracy)."""
+    if source_sr == target_sr or audio.size < 2:
+        return audio
+    if source_sr > target_sr:
+        fc = 0.45 * target_sr / float(source_sr)  # cutoff in cycles/sample (~7.2 kHz)
+        taps = 81
+        n = np.arange(taps, dtype=np.float32) - (taps - 1) / 2.0
+        h = (np.sinc(2.0 * fc * n) * np.hamming(taps)).astype(np.float32)
+        h /= float(h.sum())
+        audio = np.convolve(audio, h, mode="same").astype(np.float32)
+        if source_sr % target_sr == 0:
+            return audio[:: source_sr // target_sr]
+    new_len = max(1, int(round(audio.size * (target_sr / float(source_sr)))))
+    x_old = np.linspace(0.0, 1.0, audio.size, dtype=np.float32)
+    x_new = np.linspace(0.0, 1.0, new_len, dtype=np.float32)
+    return np.interp(x_new, x_old, audio).astype(np.float32)
+
+
 def _prepare_16k_pcm(samples: np.ndarray, source_sr: int, target_sr: int = 16000) -> bytes:
-    """Remove DC offset, peak-normalize volume for SAPI clarity, and resample to 16 kHz int16."""
+    """Remove DC offset, peak-normalize volume, and band-limit resample to 16 kHz int16."""
     if samples.size == 0:
         return b""
     audio = samples.astype(np.float32)
     audio = audio - float(np.mean(audio))
 
-    peak = float(np.max(np.abs(audio)))
-    if peak > 25.0:
-        # Normalize to ~82% of int16 max so even soft voices sound crisp to SAPI
-        gain = min(22.0, 26500.0 / peak)
-        audio = np.clip(audio * gain, -32767.0, 32767.0)
+    audio = _resample(audio, source_sr, target_sr)
 
-    if source_sr != target_sr and audio.size > 1:
-        new_len = max(1, int(round(audio.size * (target_sr / float(source_sr)))))
-        x_old = np.linspace(0.0, 1.0, audio.size, dtype=np.float32)
-        x_new = np.linspace(0.0, 1.0, new_len, dtype=np.float32)
-        audio = np.interp(x_new, x_old, audio)
+    peak = float(np.max(np.abs(audio))) if audio.size else 0.0
+    if peak > 25.0:
+        # Normalize to ~75% of int16 max; cap gain so a quiet room's hiss is not blown up
+        gain = min(12.0, 24500.0 / peak)
+        audio = np.clip(audio * gain, -32767.0, 32767.0)
 
     # Pad 180ms of quiet silence before & after utterance (helps SAPI word boundary detection)
     pad = np.zeros(int(target_sr * 0.18), dtype=np.int16)
@@ -380,6 +400,7 @@ class VoiceWorker(QThread):
         self._rec_thread: threading.Thread | None = None
         self._alias_map: dict[str, str] = {}
         self._stream_sr: int = 48000
+        self._known_phrases: list[str] = [p.strip().lower() for p in command_phrases if p.strip()]
 
     def set_muted(self, muted: bool) -> None:
         self._muted = muted
@@ -440,22 +461,52 @@ class VoiceWorker(QThread):
             self._sapi.close()
             self._sapi = None
 
-    def _recognize_google(self, pcm_bytes: bytes, sample_rate: int = 16000) -> tuple[str, float]:
+    def _is_actionable(self, text: str) -> bool:
+        """True if the transcript maps to a known command or a web / browser / AI intent."""
+        low = normalize(text)
+        if not low:
+            return False
+        if parse_voice_intent(low) is not None:
+            return True
+        if self._wake_word_enabled and self._wake_word.strip():
+            ww = self._wake_word.strip().lower()
+            if low.startswith(ww):
+                low = low[len(ww):].strip(" ,.:;-")
+        for phrase in self._known_phrases:
+            if re.search(rf"\b{re.escape(phrase)}\b", low):
+                return True
+        return False
+
+    def _recognize_google(self, pcm_bytes: bytes, sample_rate: int = 16000) -> tuple[str, float, bool]:
+        """Return (text, confidence, reached_google). reached_google=False only on network/API errors."""
         try:
             import speech_recognition as sr
-
+        except Exception:
+            return "", 0.0, False
+        try:
             recognizer = sr.Recognizer()
+            recognizer.operation_timeout = 6
             audio = sr.AudioData(pcm_bytes, sample_rate, 2)
             lang_code = LANGUAGE_MAP.get(self._language, "en-US")
             result = recognizer.recognize_google(audio, language=lang_code, show_all=True)
-            if isinstance(result, dict) and result.get("alternative"):
-                best = result["alternative"][0]
-                return str(best.get("transcript", "")).strip(), float(best.get("confidence", 0.90))
-            if isinstance(result, str) and result.strip():
-                return result.strip(), 0.90
+        except sr.RequestError:
+            return "", 0.0, False
         except Exception:
-            pass
-        return "", 0.0
+            return "", 0.0, True
+
+        if isinstance(result, dict) and result.get("alternative"):
+            alts = result["alternative"]
+            top_conf = float(alts[0].get("confidence", 0.90))
+            # Google often ranks a near-miss first ("open crow", "chat gbt"); prefer the first
+            # alternative that is an actual command, else keep Google's top guess.
+            for alt in alts:
+                txt = str(alt.get("transcript", "")).strip()
+                if txt and self._is_actionable(txt):
+                    return txt, max(top_conf, float(alt.get("confidence", top_conf))), True
+            return str(alts[0].get("transcript", "")).strip(), top_conf, True
+        if isinstance(result, str) and result.strip():
+            return result.strip(), 0.90, True
+        return "", 0.0, True  # reached Google, but it heard no words
 
     def _recognition_loop(self) -> None:
         grammar_phrases, self._alias_map = _expand_command_phrases(
@@ -485,16 +536,23 @@ class VoiceWorker(QThread):
                     text, conf = self._sapi.recognize_pcm(pcm_bytes, 16000)
                     backend = "Windows SAPI"
             elif "google only" in mode:
-                text, conf = self._recognize_google(pcm_bytes, 16000)
+                text, conf, _ = self._recognize_google(pcm_bytes, 16000)
                 backend = "Google Speech"
             else:
-                # Auto mode: modern Google Speech primary (accurate across all accents),
-                # with instant offline Windows SAPI fallback if internet is unavailable.
-                text, conf = self._recognize_google(pcm_bytes, 16000)
+                # Auto mode: Google Speech primary (accurate across accents). Offline SAPI is used ONLY
+                # when Google can't be reached: SAPI always snaps audio to the closest command phrase,
+                # so using it for speech Google found unclear produced random wrong commands.
+                text, conf, reached = self._recognize_google(pcm_bytes, 16000)
                 backend = "Google Speech"
-                if not text and self._sapi and self._sapi.available:
+                if not reached and self._sapi and self._sapi.available:
                     text, conf = self._sapi.recognize_pcm(pcm_bytes, 16000)
-                    backend = "Windows SAPI"
+                    backend = "Windows SAPI (offline)"
+
+            # SAPI is grammar-constrained: demand a clearer match before acting on it
+            if backend.startswith("Windows SAPI") and conf < 0.55:
+                if text:
+                    self.hypothesis_ready.emit(f'Unsure — heard "{text}" ({int(conf * 100)}%). Please repeat')
+                continue
 
             if not text:
                 self.hypothesis_ready.emit("No clear words caught — speak a bit louder or use Hold to Speak")
@@ -626,14 +684,15 @@ class VoiceWorker(QThread):
                         silence_blocks = 0
                     else:
                         pre_roll.append(mono)
-                        if len(pre_roll) > 4:
+                        if len(pre_roll) > 6:  # keep ~0.5s before onset so first syllables survive
                             pre_roll.pop(0)
                         if speaking:
                             speech_frames.append(mono)
                             silence_blocks += 1
 
-                    # Flush utterance after ~0.56s trailing silence (7 x 80ms) or ~4.2s max phrase
-                    if speaking and (silence_blocks >= 7 or speech_blocks >= 52):
+                    # Flush utterance after ~0.8s trailing silence (10 x 80ms) or ~10s max phrase, so
+                    # longer requests ("tell me today's weather using ChatGPT") are not chopped in half
+                    if speaking and (silence_blocks >= 10 or speech_blocks >= 125):
                         speaking = False
                         self.speech_active_changed.emit(False)
                         if speech_blocks >= 2:

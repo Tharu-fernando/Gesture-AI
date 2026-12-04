@@ -18,7 +18,11 @@ A full-stack Python desktop application built with **PySide6**, **OpenCV**, **Me
 | **Say "Search for …"** | Web search in your browser, e.g. "Search YouTube for lo-fi music", "Google weather tomorrow" |
 | **Say "Open YouTube" / "Go to …"** | Opens a website (YouTube, Gmail, GitHub, Wikipedia, … or any spoken domain) |
 | **Say "Go back" / "New tab" / "Refresh" / "Scroll down"** | Browses the active browser window |
+| **Say "Tell me today's weather using ChatGPT"** | Opens ChatGPT with that question and submits it (also "Ask ChatGPT …", "Ask Claude …", "… with Perplexity", "Ask AI …") |
+| **Spoken answers** | AI questions are also answered by Claude (with live web search) and read aloud by the Windows voice. Say "Stop" to interrupt. Set up in **Settings → Web Search & Browsing**: paste an Anthropic API key (stored only in `%APPDATA%\GestureVoice`) or set `ANTHROPIC_API_KEY`; add your city for weather. Usage is billed to that key. |
 | **Say "Open Paint"** | Opens MS Paint; Draw Mode gestures switch on while Paint is the active window |
+| **Say "Open <any app>"** | Launches any installed app found in your Start menu ("Open Spotify", "Open Word", "Open Calculator", "Open Settings"), no mapping needed |
+| **Say anything else** | Phrases that aren't a command ("Today's weather", "Cricket score", "Who won the World Cup") open a live Google search in Chrome. Questions are also answered aloud when an Anthropic API key is set. Turn off in **Settings → Web Search & Browsing** if background talk opens tabs. |
 
 ### Draw Mode (MS Paint)
 
