@@ -74,6 +74,10 @@ class CameraWorker(QThread):
         for backend in backends:
             cap = cv2.VideoCapture(self._camera_index, backend)
             if cap is not None and cap.isOpened():
+                # MJPG lets most USB / laptop webcams deliver 720p at a full 30 fps
+                # (the default uncompressed YUY2 mode often drops to 5-10 fps at 720p)
+                cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)  # always process the newest frame
                 cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
                 cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
                 cap.set(cv2.CAP_PROP_FPS, 30)
@@ -148,7 +152,7 @@ class CameraWorker(QThread):
                     last_fps_time = now
 
                 self.frame_ready.emit(qt_img, fps, f"{w}×{h}")
-                time.sleep(0.015)
+                time.sleep(0.001)  # cap.read() already waits for the next frame
         finally:
             cap.release()
             self.engine.close()

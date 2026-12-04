@@ -240,6 +240,9 @@ class MappingsView(QWidget):
         "v_open_website": "Open YouTube",
         "v_browser_nav": "Scroll down",
         "v_edit_cmds": "Undo",
+        "v_ask_ai": "Tell me today's weather using ChatGPT",
+        "v_open_app": "Open Calculator",
+        "v_catch_all": "Today's weather",
     }
 
     def _test_mapping(self, mapping: CommandMapping) -> None:

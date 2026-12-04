@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 
@@ -14,15 +15,26 @@ from gesturevoice.models import (
     CommandMapping,
     default_mappings,
 )
+from gesturevoice.services.ai_answer import AIAnswerError, ask_claude, has_credentials, load_saved_key, save_key
 from gesturevoice.services.gesture_engine import HandTrackingResult
+from gesturevoice.services.speech_output import SpeechOutput
 from gesturevoice.services.system_executor import SystemExecutor
-from gesturevoice.services.voice_intents import VoiceIntent, grammar_phrases, parse_voice_intent
+from gesturevoice.services.voice_intents import (
+    VoiceIntent,
+    catch_all_search,
+    grammar_phrases,
+    is_filler,
+    looks_like_question,
+    parse_open_app,
+    parse_voice_intent,
+)
 
 _INTENT_TO_MAPPING = {
     "search": "v_web_search",
     "open_site": "v_open_website",
     "browser": "v_browser_nav",
     "edit": "v_edit_cmds",
+    "ai_ask": "v_ask_ai",
 }
 
 
@@ -45,6 +57,7 @@ class AppController(QObject):
     voice_command_detected = Signal(str, str, float)   # (transcript, action, confidence)
     system_stopped = Signal()
     screenshot_flash = Signal()
+    ai_answer_ready = Signal(int, str, str, bool)      # (request_id, question, answer, ok) from worker thread
 
     # Data & configuration signals
     activity_logged = Signal(object)                   # ActivityEvent
@@ -58,6 +71,10 @@ class AppController(QObject):
         self.mappings: list[CommandMapping] = default_mappings()
         self.events: list[ActivityEvent] = []
         self.executor = SystemExecutor()
+        self.speech = SpeechOutput(rate=self.settings.speech_rate)
+        self._ai_key: str = load_saved_key()
+        self._ai_request_id: int = 0
+        self.ai_answer_ready.connect(self._on_ai_answer)
 
         self._camera_enabled: bool = True
         self._camera_live: bool = False
@@ -549,9 +566,24 @@ class AppController(QObject):
         if self._gesture_busy and "Gesture Priority" in self.settings.fusion_mode:
             return
 
+        # While the assistant is talking, the microphone hears its voice too: ignore everything
+        # from the mic except "stop" (typed commands have no backend tag and always go through).
+        if source_backend and self.speech.is_speaking() and not re.search(r"\b(stop|cancel|quiet)\b", cleaned.lower()):
+            return
+
+        # An installed app whose name matches exactly wins over its website ("open spotify" -> Spotify app)
+        app_name = parse_open_app(cleaned)
+        app_map = self.find_mapping("v_open_app")
+        if app_name and app_map is not None and app_map.enabled and self._os_control_enabled:
+            opened = self.executor.open_app(app_name, exact_only=True)
+            if opened:
+                self._command_count += 1
+                self._log_catch_all(cleaned, opened, confidence, source_backend)
+                return
+
         # Natural-language web search / website / browser / editing intents come first so that
         # e.g. "search for chrome extensions" is a search, not "Open Chrome".
-        intent = parse_voice_intent(cleaned, self.settings.web_search_engine)
+        intent = parse_voice_intent(cleaned, self.settings.web_search_engine, self.settings.ai_assistant)
         if intent is not None:
             intent_map = self.find_mapping(_INTENT_TO_MAPPING[intent.kind])
             if intent_map is not None and intent_map.enabled:
@@ -564,12 +596,15 @@ class AppController(QObject):
             if m.modality != "voice" or not m.enabled or m.id in INTENT_VOICE_MAPPINGS:
                 continue
             phrase = m.trigger.lower().replace("say ", "").strip('"').strip("'")
-            if phrase in lower or lower in phrase:
+            # Whole-word match only. The old `lower in phrase` check let fragments like "a" or
+            # "take" trigger "Take a screenshot".
+            if phrase and re.search(rf"\b{re.escape(phrase)}\b", lower):
                 matched_mapping = m
                 break
 
-        # Smart natural-speech keyword fallback (e.g. "open google chrome", "capture screen", "music")
-        if matched_mapping is None:
+        # Smart natural-speech keyword fallback (e.g. "open google chrome", "capture screen", "music").
+        # Short phrases only: a longer sentence that merely contains "music" is a search, not a command.
+        if matched_mapping is None and len(lower.split()) <= 4:
             keyword_map = [
                 ("v_open_chrome", ("chrome", "browser")),
                 ("v_screenshot", ("screenshot", "screen shot", "capture screen")),
@@ -577,7 +612,7 @@ class AppController(QObject):
                 ("v_stop", ("stop", "cancel", "halt")),
             ]
             for mid, keywords in keyword_map:
-                if any(kw in lower for kw in keywords):
+                if any(re.search(rf"\b{re.escape(kw)}\b", lower) for kw in keywords):
                     cand = self.find_mapping(mid)
                     if cand and cand.enabled:
                         matched_mapping = cand
@@ -585,6 +620,9 @@ class AppController(QObject):
 
         self._last_voice = f'"{cleaned}"'
         self._command_count += 1
+
+        if matched_mapping is None and self._handle_unmapped(cleaned, confidence, source_backend):
+            return
 
         if matched_mapping is None:
             self.voice_command_detected.emit(cleaned, "No mapped command", confidence)
@@ -600,6 +638,7 @@ class AppController(QObject):
             return
 
         if matched_mapping.id == "v_stop":
+            self._cancel_speech()
             self._last_gesture = "Stopped"
             msg = self.executor.stop_operation() if self._os_control_enabled else "[Preview] Stopped current operation"
             self.voice_command_detected.emit(cleaned, msg, confidence)
@@ -643,10 +682,21 @@ class AppController(QObject):
     ) -> None:
         self._last_voice = f'"{spoken}"'
         self._command_count += 1
-        if self._os_control_enabled:
+
+        mode = self.settings.ai_answer_mode.lower()
+        speak_answer = intent.kind == "ai_ask" and "speak" in mode
+        open_chat = intent.kind != "ai_ask" or "open chat" in mode
+        if speak_answer:
+            self._ask_ai_async(intent.query)
+
+        if not open_chat:
+            msg = f'Asking Claude: "{intent.query}" (answer will be spoken)'
+        elif self._os_control_enabled:
             try:
-                if intent.kind in ("search", "open_site"):
-                    opened = self.executor.open_url(intent.url, self.settings.web_browser)
+                if intent.kind in ("search", "open_site", "ai_ask"):
+                    # ChatGPT / Claude may only pre-fill the question: auto-press Enter once loaded
+                    submit_title = intent.engine if intent.kind == "ai_ask" and intent.engine in ("ChatGPT", "Claude") else ""
+                    opened = self.executor.open_url(intent.url, self.settings.web_browser, submit_title)
                     msg = f"{intent.label} ({opened.lower()})"
                 elif intent.kind == "browser":
                     msg = self.executor.browser_action(intent.action)
@@ -656,6 +706,8 @@ class AppController(QObject):
                 msg = f"Execution error: {exc}"
         else:
             msg = f"[Preview] {intent.label}"
+        if speak_answer and open_chat:
+            msg += " — spoken answer coming from Claude"
 
         tag = f" ({source_backend})" if source_backend else ""
         self.voice_command_detected.emit(spoken, msg, confidence)
@@ -668,6 +720,132 @@ class AppController(QObject):
                 status="executed",
             )
         )
+
+    # --- Catch-all: any phrase without a mapping ---
+
+    def _handle_unmapped(self, spoken: str, confidence: float, source_backend: str) -> bool:
+        """'Open <app>' launches any installed app; anything else becomes a live web search."""
+        if is_filler(spoken):
+            return False
+
+        app_name = parse_open_app(spoken)
+        app_map = self.find_mapping("v_open_app")
+        if app_name and app_map is not None and app_map.enabled:
+            if not self._os_control_enabled:
+                msg = f"[Preview] Open app: {app_name}"
+            else:
+                msg = self.executor.open_app(app_name) or ""
+            if msg:
+                self._log_catch_all(spoken, msg, confidence, source_backend)
+                return True
+            # No such app installed -> fall through and search the web for it
+
+        search_map = self.find_mapping("v_catch_all")
+        if search_map is None or not search_map.enabled:
+            return False
+
+        # Debounce: the same phrase twice within 4s (repeat recognitions) opens only one tab
+        key = spoken.strip().lower()
+        now = time.perf_counter()
+        if key == getattr(self, "_last_catch_all", ("", 0.0))[0] and now - self._last_catch_all[1] < 4.0:
+            return True
+        self._last_catch_all = (key, now)
+
+        intent = catch_all_search(spoken, self.settings.web_search_engine, self.settings.ai_city)
+        if self._os_control_enabled:
+            try:
+                opened = self.executor.open_url(intent.url, self.settings.web_browser)
+                msg = f"{intent.label} ({opened.lower()})"
+            except Exception as exc:
+                msg = f"Execution error: {exc}"
+        else:
+            msg = f"[Preview] {intent.label}"
+
+        # Questions also get a spoken answer when an API key is available (silently skipped otherwise)
+        if (
+            looks_like_question(spoken)
+            and "speak" in self.settings.ai_answer_mode.lower()
+            and has_credentials(self._ai_key)
+        ):
+            self._ask_ai_async(spoken)
+            msg += " — spoken answer coming from Claude"
+
+        self._log_catch_all(spoken, msg, confidence, source_backend)
+        return True
+
+    def _log_catch_all(self, spoken: str, msg: str, confidence: float, source_backend: str) -> None:
+        self._last_voice = f'"{spoken}"'
+        tag = f" ({source_backend})" if source_backend else ""
+        self.voice_command_detected.emit(spoken, msg, confidence)
+        self.log_event(
+            ActivityEvent.create(
+                modality="voice",
+                trigger=f'"{spoken}"{tag}',
+                action=msg,
+                confidence=confidence,
+                status="executed",
+            )
+        )
+
+    # --- Spoken AI answers ---
+
+    @property
+    def ai_key_saved(self) -> bool:
+        return bool(self._ai_key)
+
+    def set_ai_key(self, key: str) -> None:
+        self._ai_key = key.strip()
+        save_key(self._ai_key)
+        self.log_event(
+            ActivityEvent.create(
+                modality="system",
+                trigger="AI Answers",
+                action="Anthropic API key saved" if self._ai_key else "Anthropic API key removed",
+                confidence=1.0,
+                status="info",
+            )
+        )
+
+    def _ask_ai_async(self, question: str) -> None:
+        self._ai_request_id += 1
+        request_id = self._ai_request_id
+        key, city = self._ai_key, self.settings.ai_city
+
+        def _work() -> None:
+            try:
+                answer, ok = ask_claude(question, api_key=key, city=city), True
+            except AIAnswerError as exc:
+                answer, ok = str(exc), False
+            except Exception:
+                answer, ok = "Sorry, something went wrong while getting the answer.", False
+            self.ai_answer_ready.emit(request_id, question, answer, ok)  # queued to the GUI thread
+
+        threading.Thread(target=_work, name="AIAnswer", daemon=True).start()
+
+    def _on_ai_answer(self, request_id: int, question: str, answer: str, ok: bool) -> None:
+        if request_id != self._ai_request_id:
+            return  # superseded by a newer question, or cancelled with "stop"
+        self.speech.set_rate(self.settings.speech_rate)
+        self.speech.speak(answer)
+        self._last_voice = f"Answer: {answer[:60]}"
+        self.voice_command_detected.emit(question, answer, 0.99 if ok else 0.5)
+        self.log_event(
+            ActivityEvent.create(
+                modality="voice",
+                trigger=f'Claude answer to "{question}"',
+                action=answer,
+                confidence=0.99 if ok else 0.5,
+                status="executed" if ok else "info",
+            )
+        )
+
+    def _cancel_speech(self) -> None:
+        self._ai_request_id += 1
+        self.speech.stop()
+
+    def shutdown(self) -> None:
+        self._ai_request_id += 1
+        self.speech.close()
 
     def trigger_fusion_demo(self) -> None:
         """Demonstrate camera + voice working together simultaneously."""
@@ -702,6 +880,7 @@ class AppController(QObject):
 
     def stop_all_operations(self) -> None:
         """Emergency/manual stop for active operations."""
+        self._cancel_speech()
         self._last_gesture = "Idle (Stopped)"
         msg = self.executor.stop_operation() if self._os_control_enabled else "Halted active preview operations"
         self.system_stopped.emit()

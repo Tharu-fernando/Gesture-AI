@@ -85,12 +85,57 @@ def _map_active_zone(nx: float, ny: float, margin: float = 0.14) -> tuple[float,
     return sx, sy
 
 
+class _OneEuroFilter:
+    """One Euro filter (Casiez et al.): heavy smoothing when the hand is still (no jitter),
+    light smoothing when it moves fast (no lag). Far smoother than a fixed exponential + dead-zone."""
+
+    def __init__(self, min_cutoff: float = 1.2, beta: float = 12.0, d_cutoff: float = 1.0) -> None:
+        self.min_cutoff = min_cutoff
+        self.beta = beta
+        self.d_cutoff = d_cutoff
+        self._x: float | None = None
+        self._dx: float = 0.0
+        self._t: float | None = None
+
+    @staticmethod
+    def _alpha(dt: float, cutoff: float) -> float:
+        tau = 1.0 / (2.0 * math.pi * cutoff)
+        return 1.0 / (1.0 + tau / dt)
+
+    def reset(self) -> None:
+        self._x = None
+        self._dx = 0.0
+        self._t = None
+
+    def __call__(self, x: float, t: float) -> float:
+        if self._x is None or self._t is None:
+            self._x, self._t = x, t
+            return x
+        dt = max(1e-3, min(0.2, t - self._t))
+        self._t = t
+        dx = (x - self._x) / dt
+        a_d = self._alpha(dt, self.d_cutoff)
+        self._dx = a_d * dx + (1.0 - a_d) * self._dx
+        cutoff = self.min_cutoff + self.beta * abs(self._dx)
+        a = self._alpha(dt, cutoff)
+        self._x = a * x + (1.0 - a) * self._x
+        return self._x
+
+
 class _GestureStateMachine:
     """Shared smoothing, hysteresis, hold-time, and cooldown filter for gesture signals."""
 
     def __init__(self) -> None:
         self._smooth_x: float | None = None
         self._smooth_y: float | None = None
+        self._filter_x = _OneEuroFilter()
+        self._filter_y = _OneEuroFilter()
+
+        # Pose debounce: a continuous pose (index / two fingers / none) must be seen on 2 consecutive
+        # frames before it takes over, so one flickery frame doesn't stop the cursor or start a scroll.
+        self._stable_pose: str = "none"
+        self._pose_candidate: str = "none"
+        self._pose_count: int = 0
 
         self._pinch_active: bool = False
         self._last_click_ts: float = 0.0
@@ -122,6 +167,11 @@ class _GestureStateMachine:
     def reset(self) -> None:
         self._smooth_x = None
         self._smooth_y = None
+        self._filter_x.reset()
+        self._filter_y.reset()
+        self._stable_pose = "none"
+        self._pose_candidate = "none"
+        self._pose_count = 0
         self._pinch_active = False
         self._mid_pinch_active = False
         self._palm_hold_start = None
@@ -135,21 +185,34 @@ class _GestureStateMachine:
         self._scroll_axis = None
         self._axis_accum = [0.0, 0.0]
 
+    def stable_pose(self, candidate: str, frames: int = 2) -> str:
+        if candidate == self._stable_pose:
+            self._pose_count = 0
+            return self._stable_pose
+        if candidate == self._pose_candidate:
+            self._pose_count += 1
+        else:
+            self._pose_candidate = candidate
+            self._pose_count = 1
+        if self._pose_count >= frames:
+            self._stable_pose = candidate
+            self._pose_count = 0
+        return self._stable_pose
+
     def smooth_pointer(self, nx: float, ny: float, smoothing_pct: int) -> tuple[float, float]:
+        now = time.perf_counter()
         # Hold cursor steady briefly after a click so finger release doesn't drag icons or miss double-click
-        if time.perf_counter() < self._cursor_lock_until and self._smooth_x is not None and self._smooth_y is not None:
+        if now < self._cursor_lock_until and self._smooth_x is not None and self._smooth_y is not None:
             return self._smooth_x, self._smooth_y
 
         sx, sy = _map_active_zone(nx, ny)
-        # smoothing_pct: 10 (fast) -> alpha=0.65, 100 (very smooth) -> alpha=0.14
-        alpha = max(0.12, min(0.75, 0.72 - (smoothing_pct / 100.0) * 0.56))
-        if self._smooth_x is None or self._smooth_y is None:
-            self._smooth_x, self._smooth_y = sx, sy
-        else:
-            # Tiny dead-zone to eliminate stationary tremor
-            if math.hypot(sx - self._smooth_x, sy - self._smooth_y) > 0.004:
-                self._smooth_x += (sx - self._smooth_x) * alpha
-                self._smooth_y += (sy - self._smooth_y) * alpha
+        # smoothing_pct 10 -> 2.4 Hz (snappy) ... 100 -> 0.4 Hz (very steady) resting cutoff
+        min_cutoff = max(0.35, 2.6 - (smoothing_pct / 100.0) * 2.2)
+        for f in (self._filter_x, self._filter_y):
+            f.min_cutoff = min_cutoff
+            f.beta = 14.0
+        self._smooth_x = min(1.0, max(0.0, self._filter_x(sx, now)))
+        self._smooth_y = min(1.0, max(0.0, self._filter_y(sy, now)))
         return self._smooth_x, self._smooth_y
 
     def check_pinch(self, is_pinched: bool, is_released: bool) -> str:
@@ -547,6 +610,12 @@ class GestureEngine:
             self._state.reset_scroll()
             return res
         self._state.check_open_palm_toggle(False)
+
+        # Debounce continuous poses so a single noisy frame doesn't interrupt cursor / scroll
+        candidate = "two" if is_two_fingers else ("index" if is_index_only else "none")
+        pose = self._state.stable_pose(candidate)
+        is_two_fingers = pose == "two" and index_up
+        is_index_only = pose == "index" and index_up
 
         # Priority 3: Two Fingers — up/down scroll or sideways (left/right) scroll
         if is_two_fingers:

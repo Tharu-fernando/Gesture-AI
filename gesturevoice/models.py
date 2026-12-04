@@ -75,7 +75,11 @@ class AppSettings:
     natural_swipe: bool = False            # True: content follows the hand (touchscreen style)
     draw_mode: str = "Auto (when Paint is active)"   # | "Always on" | "Off"
     web_search_engine: str = "Google"
-    web_browser: str = "System default"
+    web_browser: str = "Google Chrome"    # falls back to the system default if Chrome isn't installed
+    ai_assistant: str = "ChatGPT"
+    ai_answer_mode: str = "Open chat + speak answer"   # | "Speak answer only" | "Open chat only"
+    ai_city: str = ""                      # optional, improves weather / local answers
+    speech_rate: int = 0                   # -10 (slow) .. 10 (fast) Windows voice speed
 
 
 def default_mappings() -> list[CommandMapping]:
@@ -235,6 +239,37 @@ def default_mappings() -> list[CommandMapping]:
             enabled=True,
         ),
         CommandMapping(
+            id="v_ask_ai",
+            modality="voice",
+            trigger='Say "Ask ChatGPT …" / "… using ChatGPT"',
+            action="Asks ChatGPT (or Claude / Perplexity / Copilot) and shows the answer",
+            description='e.g. "Tell me today\'s weather using ChatGPT", "Ask ChatGPT for a pasta recipe", '
+            '"Ask Claude to explain black holes", "Ask AI …" (uses the assistant chosen in Settings → Web).',
+            category="Web",
+            enabled=True,
+        ),
+        CommandMapping(
+            id="v_open_app",
+            modality="voice",
+            trigger='Say "Open <any app>"',
+            action="Launches any installed app",
+            description='e.g. "Open Spotify", "Open Word", "Launch Calculator", "Open Settings" — found from '
+            "your Start menu, no mapping needed. If no app matches, it searches the web instead.",
+            category="Apps",
+            enabled=True,
+        ),
+        CommandMapping(
+            id="v_catch_all",
+            modality="voice",
+            trigger="Say anything else",
+            action="Searches Google in Chrome (+ spoken answer)",
+            description='Any phrase that is not a command, e.g. "Today\'s weather", "Cricket score", '
+            '"Who won the World Cup", opens a live Google search. Questions are also answered aloud '
+            "when an Anthropic API key is set. Turn this off if background talk opens tabs.",
+            category="Web",
+            enabled=True,
+        ),
+        CommandMapping(
             id="v_open_paint",
             modality="voice",
             trigger='Say "Open Paint"',
@@ -257,4 +292,6 @@ def default_mappings() -> list[CommandMapping]:
 
 
 # Voice mappings handled by the natural-language intent parser rather than a literal phrase
-INTENT_VOICE_MAPPINGS = {"v_web_search", "v_open_website", "v_browser_nav", "v_edit_cmds"}
+INTENT_VOICE_MAPPINGS = {
+    "v_web_search", "v_open_website", "v_browser_nav", "v_edit_cmds", "v_ask_ai", "v_open_app", "v_catch_all",
+}

@@ -465,5 +465,6 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event: QCloseEvent) -> None:
         self._stop_camera()
         self._stop_voice()
+        self.controller.shutdown()
         self.floating_hud.close()
         event.accept()
