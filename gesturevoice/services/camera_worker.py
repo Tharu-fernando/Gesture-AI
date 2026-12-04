@@ -1,4 +1,4 @@
-"""Non-blocking OpenCV webcam capture worker running on a dedicated QThread."""
+"""Non-blocking OpenCV webcam + live Hand Gesture Recognition worker running on a QThread."""
 
 from __future__ import annotations
 
@@ -9,33 +9,57 @@ import cv2
 from PySide6.QtCore import QThread, Signal
 from PySide6.QtGui import QImage
 
+from gesturevoice.services.gesture_engine import GestureEngine, HandTrackingResult
+
 
 class CameraWorker(QThread):
-    """Captures live frames from an OpenCV webcam and emits Qt-safe QImages."""
+    """Captures live frames from OpenCV, runs GestureEngine, and emits Qt-safe results."""
 
     frame_ready = Signal(QImage, float, str)  # (frame, fps, "WxH")
+    hand_updated = Signal(object)             # HandTrackingResult
     status_changed = Signal(str, bool)        # (status_message, is_live)
 
-    def __init__(self, camera_index: int = 0, mirror: bool = True, parent=None) -> None:
+    def __init__(
+        self,
+        camera_index: int = 0,
+        mirror: bool = True,
+        gesture_enabled: bool = True,
+        sensitivity: int = 75,
+        smoothing: int = 60,
+        model_path: str | None = None,
+        parent=None,
+    ) -> None:
         super().__init__(parent)
         self._camera_index = camera_index
         self._mirror = mirror
+        self._gesture_enabled = gesture_enabled
         self._running = False
+        self._pending_model_path: str | None = None
+
+        self.engine = GestureEngine(model_path=model_path)
+        self.engine.update_tuning(sensitivity, smoothing)
 
     def set_mirror(self, mirror: bool) -> None:
         self._mirror = mirror
 
-    def set_camera_index(self, index: int) -> None:
-        self._camera_index = index
+    def set_gesture_enabled(self, enabled: bool) -> None:
+        self._gesture_enabled = enabled
+
+    def set_tuning(self, sensitivity: int, smoothing: int) -> None:
+        self.engine.update_tuning(sensitivity, smoothing)
+
+    def request_model_reload(self, model_path: str) -> None:
+        self._pending_model_path = model_path
 
     def stop_capture(self) -> None:
         self._running = False
         if self.isRunning():
-            self.wait(1500)
+            self.wait(1800)
+        self.engine.close()
 
     def _open_camera(self) -> cv2.VideoCapture | None:
         is_windows = platform.system() == "Windows"
-        backends = [cv2.CAP_DSHOW, cv2.CAP_ANY] if is_windows else [cv2.CAP_ANY]
+        backends = [cv2.CAP_DSHOW, cv2.CAP_MSMF, cv2.CAP_ANY] if is_windows else [cv2.CAP_ANY]
 
         for backend in backends:
             cap = cv2.VideoCapture(self._camera_index, backend)
@@ -43,10 +67,12 @@ class CameraWorker(QThread):
                 cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
                 cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
                 cap.set(cv2.CAP_PROP_FPS, 30)
-                # Verify we can actually read a frame
-                ok, _ = cap.read()
-                if ok:
-                    return cap
+                # Allow a few warmup reads for USB webcams
+                for _ in range(6):
+                    ok, frame = cap.read()
+                    if ok and frame is not None and frame.size > 0:
+                        return cap
+                    time.sleep(0.04)
             if cap is not None:
                 cap.release()
         return None
@@ -58,13 +84,13 @@ class CameraWorker(QThread):
         cap = self._open_camera()
         if cap is None:
             self.status_changed.emit(
-                f"No webcam detected on Camera #{self._camera_index} (Demo overlay ready)",
+                f"No webcam detected on Camera #{self._camera_index} (Simulator & voice still active)",
                 False,
             )
             self._running = False
             return
 
-        self.status_changed.emit(f"Camera #{self._camera_index} Live", True)
+        self.status_changed.emit(f"Camera #{self._camera_index} Live ({self.engine.engine_name})", True)
 
         frame_count = 0
         fps = 0.0
@@ -72,6 +98,14 @@ class CameraWorker(QThread):
 
         try:
             while self._running:
+                if self._pending_model_path is not None:
+                    new_path = self._pending_model_path
+                    self._pending_model_path = None
+                    self.engine.load_model(new_path)
+                    self.status_changed.emit(
+                        f"Camera #{self._camera_index} Live ({self.engine.engine_name})", True
+                    )
+
                 ok, frame = cap.read()
                 if not ok or frame is None:
                     time.sleep(0.03)
@@ -81,9 +115,19 @@ class CameraWorker(QThread):
                     frame = cv2.flip(frame, 1)
 
                 rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+
+                # Run live hand gesture recognition when enabled (isolated so frame errors never kill stream)
+                if self._gesture_enabled:
+                    try:
+                        hand_result = self.engine.process_frame(rgb)
+                    except Exception:
+                        hand_result = HandTrackingResult(engine_name=self.engine.engine_name)
+                else:
+                    hand_result = HandTrackingResult(engine_name=self.engine.engine_name)
+                self.hand_updated.emit(hand_result)
+
                 h, w, ch = rgb.shape
-                bytes_per_line = ch * w
-                qt_img = QImage(rgb.data, w, h, bytes_per_line, QImage.Format.Format_RGB888).copy()
+                qt_img = QImage(rgb.data, w, h, ch * w, QImage.Format.Format_RGB888).copy()
 
                 frame_count += 1
                 now = time.perf_counter()
@@ -94,8 +138,8 @@ class CameraWorker(QThread):
                     last_fps_time = now
 
                 self.frame_ready.emit(qt_img, fps, f"{w}×{h}")
-                # Cap loop softly around ~30-35 FPS to keep CPU low
-                time.sleep(0.025)
+                time.sleep(0.015)
         finally:
             cap.release()
+            self.engine.close()
             self.status_changed.emit("Camera Off", False)

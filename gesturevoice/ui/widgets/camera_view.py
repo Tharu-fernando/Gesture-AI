@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from gesturevoice.services.gesture_engine import HAND_CONNECTIONS, HandTrackingResult
 from gesturevoice.state import AppController
 from gesturevoice.theme import COLORS
 
@@ -35,8 +36,10 @@ class _VideoCanvas(QWidget):
         self._resolution: str = ""
         self._status_text: str = "Initializing webcam..."
         self._is_live: bool = False
+        self._video_draw_rect: QRectF = QRectF()
+        self._hand_result: HandTrackingResult | None = None
 
-        # Active simulated gesture overlay state
+        # Active simulated / detected gesture overlay state
         self._active_gesture_id: str = ""
         self._active_gesture_label: str = ""
         self._active_confidence: float = 0.0
@@ -64,7 +67,12 @@ class _VideoCanvas(QWidget):
         self._is_live = False
         self._fps = 0.0
         self._resolution = ""
+        self._hand_result = None
         self._status_text = status_text
+        self.update()
+
+    def set_hand_result(self, result: HandTrackingResult) -> None:
+        self._hand_result = result
         self.update()
 
     def show_gesture_effect(self, gesture_id: str, label: str, confidence: float) -> None:
@@ -119,9 +127,11 @@ class _VideoCanvas(QWidget):
         if self._frame is not None and self.controller.camera_enabled:
             self._draw_video_frame(painter, rect)
         else:
+            self._video_draw_rect = rect
             self._draw_standby_backdrop(painter, rect)
 
         if self.controller.settings.show_overlay_hud:
+            self._draw_live_hand_overlay(painter, self._video_draw_rect)
             self._draw_hud_chrome(painter, rect)
             self._draw_gesture_simulation(painter, rect)
 
@@ -154,7 +164,8 @@ class _VideoCanvas(QWidget):
         draw_h = img_h * scale
         x = rect.center().x() - draw_w / 2
         y = rect.center().y() - draw_h / 2
-        painter.drawImage(QRectF(x, y, draw_w, draw_h), self._frame)
+        self._video_draw_rect = QRectF(x, y, draw_w, draw_h)
+        painter.drawImage(self._video_draw_rect, self._frame)
 
         # Subtle dark top/bottom vignette for HUD legibility
         grad = QLinearGradient(0, 0, 0, rect.height())
@@ -211,6 +222,98 @@ class _VideoCanvas(QWidget):
             Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
             msg,
         )
+
+    def _draw_live_hand_overlay(self, painter: QPainter, target: QRectF) -> None:
+        """Render real-time MediaPipe 21-pt skeleton or OpenCV contour & fingertips."""
+        res = self._hand_result
+        if res is None or not res.hand_present or target.isEmpty():
+            return
+
+        def _map(pt: tuple[float, float]) -> QPointF:
+            return QPointF(target.left() + pt[0] * target.width(), target.top() + pt[1] * target.height())
+
+        # Case 1: MediaPipe 21-point hand skeleton
+        if len(res.landmarks) == 21:
+            # Subtle dashed active control zone guide (maps to full screen)
+            zone = QRectF(
+                target.left() + 0.14 * target.width(),
+                target.top() + 0.14 * target.height(),
+                0.72 * target.width(),
+                0.72 * target.height(),
+            )
+            zone_pen = QPen(QColor(34, 211, 238, 55), 1.0, Qt.PenStyle.DashLine)
+            painter.setPen(zone_pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(zone, 10, 10)
+
+            bone_col = QColor(COLORS["accent_warning"] if self.controller.gesture_paused else COLORS["accent_vision"])
+            bone_col.setAlpha(220)
+            painter.setPen(QPen(bone_col, 2.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            for a_idx, b_idx in HAND_CONNECTIONS:
+                painter.drawLine(_map(res.landmarks[a_idx]), _map(res.landmarks[b_idx]))
+
+            fingertip_ids = {4, 8, 12, 16, 20}
+            for idx, pt in enumerate(res.landmarks):
+                qp = _map(pt)
+                if idx in fingertip_ids:
+                    painter.setPen(QPen(QColor("#FFFFFF"), 1.6))
+                    painter.setBrush(QColor(COLORS["accent_fusion"] if idx == 8 else COLORS["accent_vision"]))
+                    painter.drawEllipse(qp, 6.0, 6.0)
+                else:
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.setBrush(QColor("#E2E8F0"))
+                    painter.drawEllipse(qp, 3.2, 3.2)
+
+            # Live pinch connector highlight
+            if res.gesture_id == "g_pinch_click":
+                p4, p8 = _map(res.landmarks[4]), _map(res.landmarks[8])
+                mid = QPointF((p4.x() + p8.x()) * 0.5, (p4.y() + p8.y()) * 0.5)
+                painter.setPen(QPen(QColor(COLORS["accent_fusion"]), 2.6))
+                painter.setBrush(QColor(52, 211, 153, 80))
+                painter.drawEllipse(mid, 14, 14)
+
+            # Live Open Palm hold progress arc
+            if res.palm_hold_progress > 0.01:
+                palm_center = _map(res.landmarks[9])
+                arc_rect = QRectF(palm_center.x() - 28, palm_center.y() - 28, 56, 56)
+                painter.setPen(QPen(QColor(COLORS["accent_warning"]), 3.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawArc(arc_rect, 90 * 16, int(-res.palm_hold_progress * 360 * 16))
+
+            # Floating live gesture pill right above the hand
+            if res.gesture_label:
+                top_pt = min((_map(p) for p in res.landmarks), key=lambda q: q.y())
+                pill_w = 185
+                px = max(12.0, min(self.width() - pill_w - 12.0, top_pt.x() - pill_w / 2))
+                py = max(56.0, top_pt.y() - 36.0)
+                pill = QRectF(px, py, pill_w, 24)
+                painter.setPen(QPen(bone_col, 1.1))
+                painter.setBrush(QColor(10, 16, 30, 215))
+                painter.drawRoundedRect(pill, 12, 12)
+                painter.setPen(QColor("#F8FAFC"))
+                painter.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
+                painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, res.gesture_label)
+            return
+
+        # Case 2: OpenCV local hand contour + fingertips
+        if len(res.contour_points) >= 3:
+            path = QPainterPath()
+            first = _map(res.contour_points[0])
+            path.moveTo(first)
+            for pt in res.contour_points[1:]:
+                path.lineTo(_map(pt))
+            path.closeSubpath()
+
+            col = QColor(COLORS["accent_warning"] if self.controller.gesture_paused else COLORS["accent_vision"])
+            painter.setPen(QPen(col, 2.0))
+            painter.setBrush(QColor(col.red(), col.green(), col.blue(), 34))
+            painter.drawPath(path)
+
+        for idx, tip in enumerate(res.fingertips):
+            qp = _map(tip)
+            painter.setPen(QPen(QColor("#FFFFFF"), 1.5))
+            painter.setBrush(QColor(COLORS["accent_fusion"] if idx == 0 else COLORS["accent_vision"]))
+            painter.drawEllipse(qp, 6.0, 6.0)
 
     def _draw_hud_chrome(self, painter: QPainter, rect: QRectF) -> None:
         # Corner viewfinder brackets
@@ -388,10 +491,10 @@ class CameraViewCard(QFrame):
         title_col.setSpacing(2)
         title = QLabel("Vision Feed — Hand Gestures")
         title.setObjectName("SectionTitle")
-        subtitle = QLabel("Live OpenCV webcam + HUD overlay")
-        subtitle.setObjectName("MutedLabel")
+        self.subtitle = QLabel("Live OpenCV webcam + real-time hand tracker")
+        self.subtitle.setObjectName("MutedLabel")
         title_col.addWidget(title)
-        title_col.addWidget(subtitle)
+        title_col.addWidget(self.subtitle)
         header.addLayout(title_col, 1)
 
         self.mirror_btn = QPushButton("Mirror")
@@ -418,6 +521,7 @@ class CameraViewCard(QFrame):
         layout.addWidget(self.canvas, 1)
 
         # Connect controller signals
+        controller.hand_tracked.connect(self.canvas.set_hand_result)
         controller.gesture_detected.connect(self.canvas.show_gesture_effect)
         controller.gesture_paused_changed.connect(self._sync_pause_button)
         controller.camera_enabled_changed.connect(self._sync_camera_button)
@@ -429,7 +533,10 @@ class CameraViewCard(QFrame):
         self.canvas.set_frame(image, fps, resolution)
 
     def on_camera_status(self, status_text: str, is_live: bool) -> None:
-        if not is_live:
+        if is_live:
+            self.subtitle.setText(status_text)
+        else:
+            self.subtitle.setText(f"Standby • {self.controller.vision_engine_name}")
             self.canvas.set_offline(status_text)
 
     def _on_mirror_clicked(self, checked: bool) -> None:

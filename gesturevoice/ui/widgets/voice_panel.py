@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import time
 
-from PySide6.QtCore import QRectF, Qt, QTimer
+from PySide6.QtCore import QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QLinearGradient, QPainter
 from PySide6.QtWidgets import (
     QFrame,
@@ -31,6 +31,7 @@ class _WaveformVisualizer(QWidget):
         self.setMaximumHeight(92)
         self._active = True
         self._energy = 0.22
+        self._live_mic_level = 0.0
         self._burst_until = 0.0
         self._bar_count = 32
 
@@ -41,7 +42,12 @@ class _WaveformVisualizer(QWidget):
 
     def set_listening(self, listening: bool) -> None:
         self._active = listening
+        if not listening:
+            self._live_mic_level = 0.0
         self.update()
+
+    def set_audio_level(self, level: float) -> None:
+        self._live_mic_level = max(0.0, min(1.0, float(level)))
 
     def pulse_speech(self, duration: float = 1.6) -> None:
         self._burst_until = time.perf_counter() + duration
@@ -58,8 +64,9 @@ class _WaveformVisualizer(QWidget):
 
         now = time.perf_counter()
         in_burst = self._active and now < self._burst_until
-        target_energy = 0.92 if in_burst else (0.24 if self._active else 0.06)
-        self._energy += (target_energy - self._energy) * 0.16
+        mic_boost = 0.20 + self._live_mic_level * 0.80 if self._active else 0.06
+        target_energy = max(mic_boost, 0.92 if in_burst else 0.0)
+        self._energy += (target_energy - self._energy) * 0.24
 
         pad_x = 16.0
         usable_w = rect.width() - pad_x * 2
@@ -96,7 +103,10 @@ class _WaveformVisualizer(QWidget):
 
 
 class VoiceEngineCard(QFrame):
-    """Voice recognition status card with waveform, transcript bubble, and custom voice tester."""
+    """Voice recognition status card with waveform, transcript bubble, push-to-talk, and text tester."""
+
+    ptt_pressed = Signal()
+    ptt_released = Signal()
 
     def __init__(self, controller: AppController, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -119,11 +129,17 @@ class VoiceEngineCard(QFrame):
         title_col.addWidget(self.subtitle)
         header.addLayout(title_col, 1)
 
+        self.ptt_btn = QPushButton("Hold to Speak")
+        self.ptt_btn.setToolTip("Optional: hold while speaking a command, or just speak hands-free anytime")
+        self.ptt_btn.pressed.connect(self._on_ptt_pressed)
+        self.ptt_btn.released.connect(self._on_ptt_released)
+
         self.mic_btn = QPushButton("Mic: On")
         self.mic_btn.setObjectName("VoiceButton")
         self.mic_btn.setCheckable(True)
         self.mic_btn.setChecked(controller.voice_enabled)
         self.mic_btn.clicked.connect(self._on_mic_toggled)
+        header.addWidget(self.ptt_btn)
         header.addWidget(self.mic_btn)
         layout.addLayout(header)
 
@@ -187,8 +203,28 @@ class VoiceEngineCard(QFrame):
         # Wire controller signals
         controller.voice_enabled_changed.connect(self._sync_voice_state)
         controller.voice_command_detected.connect(self._on_voice_detected)
+        controller.voice_status_changed.connect(self.on_voice_status)
         controller.system_stopped.connect(self._on_system_stopped)
         controller.settings_changed.connect(self._sync_settings)
+
+    def set_audio_level(self, level: float) -> None:
+        self.waveform.set_audio_level(level)
+
+    def _on_ptt_pressed(self) -> None:
+        self.ptt_btn.setText("Recording...")
+        self.ptt_pressed.emit()
+
+    def _on_ptt_released(self) -> None:
+        self.ptt_btn.setText("Hold to Speak")
+        self.ptt_released.emit()
+
+    def on_hypothesis(self, text: str) -> None:
+        self.waveform.pulse_speech(0.55)
+        self.action_lbl.setText(text)
+        self.action_lbl.setStyleSheet(f"color: {COLORS['accent_vision']}; font-size: 12px;")
+
+    def on_voice_status(self, status_text: str, _is_live: bool) -> None:
+        self.subtitle.setText(status_text)
 
     def _on_mic_toggled(self, checked: bool) -> None:
         self.controller.set_voice_enabled(checked)

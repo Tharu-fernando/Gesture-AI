@@ -1,4 +1,4 @@
-"""Main Control Dashboard window with sidebar navigation, live camera worker, and Mini HUD switcher."""
+"""Main Control Dashboard window wiring live Vision AI, Voice AI, OS Control, and Mini HUD."""
 
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 from gesturevoice import __app_name__, __version__
 from gesturevoice.models import ActivityEvent
 from gesturevoice.services.camera_worker import CameraWorker
+from gesturevoice.services.voice_worker import VoiceWorker
 from gesturevoice.state import AppController
 from gesturevoice.theme import COLORS
 from gesturevoice.ui.floating_hud import FloatingHUD
@@ -40,9 +41,14 @@ class MainWindow(QMainWindow):
         # Floating HUD instance
         self.floating_hud = FloatingHUD(controller)
 
-        # Camera thread lifecycle
+        # Background AI workers
         self.camera_worker: CameraWorker | None = None
+        self.voice_worker: VoiceWorker | None = None
+        self._ptt_connected: bool = False
         self._active_camera_index = controller.settings.camera_index
+        self._active_model_path = controller.settings.mediapipe_model_path
+        self._active_voice_mode = controller.settings.voice_engine_mode
+        self._active_wake_cfg = (controller.settings.wake_word_enabled, controller.settings.wake_word)
 
         # Build UI layout
         central = QWidget()
@@ -72,29 +78,34 @@ class MainWindow(QMainWindow):
 
         root_layout.addLayout(right_col, 1)
 
-        # Connect signals
+        # Connect controller signals
         controller.camera_enabled_changed.connect(self._on_camera_enabled_changed)
-        controller.gesture_enabled_changed.connect(self._sync_topbar_toggles)
+        controller.gesture_enabled_changed.connect(self._on_gesture_enabled_changed)
         controller.gesture_paused_changed.connect(self._sync_topbar_toggles)
-        controller.voice_enabled_changed.connect(self._sync_topbar_toggles)
+        controller.voice_enabled_changed.connect(self._on_voice_enabled_changed)
+        controller.os_control_enabled_changed.connect(self._sync_topbar_toggles)
+        controller.camera_status_changed.connect(self._sync_sidebar_status)
+        controller.voice_status_changed.connect(self._sync_sidebar_status)
         controller.settings_changed.connect(self._on_settings_changed)
+        controller.mappings_changed.connect(self._restart_voice_worker_if_running)
         controller.hud_mode_requested.connect(self._switch_hud_mode)
 
         self._setup_demo_shortcuts()
         self._select_page(0)
         self._sync_topbar_toggles()
 
-        # Log startup event & start OpenCV webcam
+        # Log startup event & start live Vision + Voice AI workers
         controller.log_event(
             ActivityEvent.create(
                 modality="system",
-                trigger="GestureVoice Ready",
-                action="Frontend initialized — live webcam & mock AI triggers active",
+                trigger="GestureVoice Live",
+                action="Vision hand tracker, microphone voice listener, and OS executor initialized",
                 confidence=1.0,
                 status="info",
             )
         )
         self._start_camera()
+        self._start_voice()
 
     # --- Sidebar & TopBar builders ---
 
@@ -135,21 +146,21 @@ class MainWindow(QMainWindow):
 
         layout.addStretch()
 
-        # Quick Architecture Status Card
+        # Live AI Engine Status Card
         info_card = QFrame()
         info_card.setObjectName("SubCard")
         info_layout = QVBoxLayout(info_card)
         info_layout.setContentsMargins(12, 10, 12, 10)
         info_layout.setSpacing(4)
 
-        mode_lbl = QLabel("FRONTEND MODE")
-        mode_lbl.setStyleSheet(f"color: {COLORS['accent_fusion']}; font-size: 10px; font-weight: 700;")
-        desc_lbl = QLabel("OpenCV Webcam Live\nAI Backend: Mocked")
-        desc_lbl.setStyleSheet("font-size: 11px; color: #CBD5E1;")
-        ver_lbl = QLabel(f"v{__version__}")
+        self.sidebar_mode_lbl = QLabel("AI ENGINE LIVE")
+        self.sidebar_mode_lbl.setStyleSheet(f"color: {COLORS['accent_fusion']}; font-size: 10px; font-weight: 700;")
+        self.sidebar_detail_lbl = QLabel("Vision: Initializing...\nVoice: Initializing...")
+        self.sidebar_detail_lbl.setStyleSheet("font-size: 11px; color: #CBD5E1;")
+        ver_lbl = QLabel(f"v{__version__}  •  Esc = Stop")
         ver_lbl.setObjectName("MutedLabel")
-        info_layout.addWidget(mode_lbl)
-        info_layout.addWidget(desc_lbl)
+        info_layout.addWidget(self.sidebar_mode_lbl)
+        info_layout.addWidget(self.sidebar_detail_lbl)
         info_layout.addWidget(ver_lbl)
         layout.addWidget(info_card)
 
@@ -169,7 +180,7 @@ class MainWindow(QMainWindow):
 
         layout = QHBoxLayout(topbar)
         layout.setContentsMargins(20, 0, 20, 0)
-        layout.setSpacing(10)
+        layout.setSpacing(8)
 
         self.page_heading = QLabel("Live Control Dashboard")
         self.page_heading.setStyleSheet("font-size: 15px; font-weight: 700;")
@@ -180,6 +191,17 @@ class MainWindow(QMainWindow):
         self.fusion_pill.setFixedHeight(26)
         layout.addWidget(self.fusion_pill)
         layout.addStretch()
+
+        # Live OS Execution Safety Toggle
+        self.os_control_btn = QPushButton("OS Control: LIVE")
+        self.os_control_btn.setObjectName("FusionButton")
+        self.os_control_btn.setCheckable(True)
+        self.os_control_btn.setChecked(self.controller.os_control_enabled)
+        self.os_control_btn.setToolTip(
+            "When LIVE, gestures and voice perform real mouse, scroll, app launch, and screenshot actions.\n"
+            "Click to switch to Safe Preview mode."
+        )
+        self.os_control_btn.clicked.connect(self.controller.set_os_control_enabled)
 
         # Quick Global Toggles
         self.toggle_gesture_btn = QPushButton("Gestures: ON")
@@ -192,13 +214,15 @@ class MainWindow(QMainWindow):
         self.toggle_voice_btn.setChecked(self.controller.voice_enabled)
         self.toggle_voice_btn.clicked.connect(self.controller.set_voice_enabled)
 
-        self.stop_btn = QPushButton("Stop Operation")
+        self.stop_btn = QPushButton("Stop")
         self.stop_btn.setObjectName("DangerButton")
+        self.stop_btn.setToolTip("Immediately halt active operations (Esc)")
         self.stop_btn.clicked.connect(self.controller.stop_all_operations)
 
         self.mini_hud_btn = QPushButton("Mini HUD")
         self.mini_hud_btn.clicked.connect(lambda: self.controller.hud_mode_requested.emit(True))
 
+        layout.addWidget(self.os_control_btn)
         layout.addWidget(self.toggle_gesture_btn)
         layout.addWidget(self.toggle_voice_btn)
         layout.addWidget(self.stop_btn)
@@ -216,8 +240,23 @@ class MainWindow(QMainWindow):
             btn.style().unpolish(btn)
             btn.style().polish(btn)
 
+    def _sync_sidebar_status(self, *_args) -> None:
+        c = self.controller
+        v_text = c.vision_engine_name if c.camera_live else "Standby"
+        a_text = "Mic Live (SAPI/Google)" if c.voice_live else "Standby / Text"
+        self.sidebar_detail_lbl.setText(f"Vision: {v_text}\nVoice: {a_text}")
+
     def _sync_topbar_toggles(self, *_args) -> None:
         c = self.controller
+
+        self.os_control_btn.blockSignals(True)
+        self.os_control_btn.setChecked(c.os_control_enabled)
+        self.os_control_btn.setText("OS Control: LIVE" if c.os_control_enabled else "OS Control: PREVIEW")
+        self.os_control_btn.setObjectName("FusionButton" if c.os_control_enabled else "")
+        self.os_control_btn.style().unpolish(self.os_control_btn)
+        self.os_control_btn.style().polish(self.os_control_btn)
+        self.os_control_btn.blockSignals(False)
+
         self.toggle_gesture_btn.blockSignals(True)
         self.toggle_gesture_btn.setChecked(c.gesture_enabled)
         if not c.gesture_enabled:
@@ -264,9 +303,10 @@ class MainWindow(QMainWindow):
                 "padding: 4px 11px; border-radius: 11px; font-size: 11px; font-weight: 600;"
             )
 
+        self._sync_sidebar_status()
+
     def _switch_hud_mode(self, show_hud: bool) -> None:
         if show_hud:
-            # Position HUD cleanly near top-right of screen if not yet placed
             screen = self.screen().availableGeometry()
             self.floating_hud.move(screen.right() - self.floating_hud.width() - 28, screen.top() + 28)
             self.hide()
@@ -278,7 +318,7 @@ class MainWindow(QMainWindow):
             self.raise_()
             self.activateWindow()
 
-    # --- Keyboard Shortcuts (1-8 for quick simulation when not typing in an input) ---
+    # --- Keyboard Shortcuts (1-8 for quick test triggers + Esc emergency stop) ---
 
     def _setup_demo_shortcuts(self) -> None:
         shortcut_map = {
@@ -290,6 +330,7 @@ class MainWindow(QMainWindow):
             "6": lambda: self.controller.trigger_voice_command("Take a screenshot", 0.95),
             "7": lambda: self.controller.trigger_voice_command("Play music", 0.93),
             "8": lambda: self.controller.trigger_voice_command("Stop", 0.99),
+            "Escape": self.controller.stop_all_operations,
         }
         for key, fn in shortcut_map.items():
             sc = QShortcut(QKeySequence(key), self)
@@ -300,7 +341,7 @@ class MainWindow(QMainWindow):
             return
         fn()
 
-    # --- OpenCV Camera Lifecycle ---
+    # --- OpenCV Camera + Gesture AI Lifecycle ---
 
     def _start_camera(self) -> None:
         self._stop_camera()
@@ -308,8 +349,18 @@ class MainWindow(QMainWindow):
             return
         s = self.controller.settings
         self._active_camera_index = s.camera_index
-        self.camera_worker = CameraWorker(camera_index=s.camera_index, mirror=s.mirror_camera, parent=self)
+        self._active_model_path = s.mediapipe_model_path
+        self.camera_worker = CameraWorker(
+            camera_index=s.camera_index,
+            mirror=s.mirror_camera,
+            gesture_enabled=self.controller.gesture_enabled,
+            sensitivity=s.gesture_sensitivity,
+            smoothing=s.cursor_smoothing,
+            model_path=s.mediapipe_model_path or None,
+            parent=self,
+        )
         self.camera_worker.frame_ready.connect(self.dashboard_view.camera_card.on_frame_ready)
+        self.camera_worker.hand_updated.connect(self.controller.handle_hand_tracking)
         self.camera_worker.status_changed.connect(self.controller.update_camera_status)
         self.camera_worker.start()
 
@@ -326,13 +377,85 @@ class MainWindow(QMainWindow):
             self._stop_camera()
             self.controller.update_camera_status("Camera Off", False)
 
+    def _on_gesture_enabled_changed(self, enabled: bool) -> None:
+        if self.camera_worker is not None:
+            self.camera_worker.set_gesture_enabled(enabled)
+        self._sync_topbar_toggles()
+
+    # --- Microphone + Voice AI Lifecycle ---
+
+    def _start_voice(self) -> None:
+        self._stop_voice()
+        s = self.controller.settings
+        self.voice_worker = VoiceWorker(
+            command_phrases=self.controller.voice_command_phrases(),
+            language=s.voice_language,
+            engine_mode=s.voice_engine_mode,
+            wake_word_enabled=s.wake_word_enabled,
+            wake_word=s.wake_word,
+            min_confidence=s.voice_confidence_threshold,
+            parent=self,
+        )
+        self.voice_worker.set_muted(not self.controller.voice_enabled)
+        self.voice_worker.audio_level.connect(self.dashboard_view.voice_panel.set_audio_level)
+        self.voice_worker.hypothesis_ready.connect(self.dashboard_view.voice_panel.on_hypothesis)
+        self.voice_worker.speech_active_changed.connect(self.controller.set_speech_active)
+        self.voice_worker.transcript_ready.connect(
+            lambda txt, conf, backend: self.controller.trigger_voice_command(txt, conf, backend)
+        )
+        self.voice_worker.status_changed.connect(self.controller.update_voice_status)
+        if self._ptt_connected:
+            self.dashboard_view.voice_panel.ptt_pressed.disconnect()
+            self.dashboard_view.voice_panel.ptt_released.disconnect()
+            self._ptt_connected = False
+        self.dashboard_view.voice_panel.ptt_pressed.connect(self.voice_worker.start_push_to_talk)
+        self.dashboard_view.voice_panel.ptt_released.connect(self.voice_worker.stop_push_to_talk)
+        self._ptt_connected = True
+        self.voice_worker.start()
+
+    def _stop_voice(self) -> None:
+        if self.voice_worker is not None:
+            self.voice_worker.stop_listening()
+            self.voice_worker.deleteLater()
+            self.voice_worker = None
+
+    def _restart_voice_worker_if_running(self) -> None:
+        if self.voice_worker is not None and self.voice_worker.isRunning():
+            self._start_voice()
+
+    def _on_voice_enabled_changed(self, enabled: bool) -> None:
+        if self.voice_worker is not None:
+            self.voice_worker.set_muted(not enabled)
+        self._sync_topbar_toggles()
+
+    # --- Settings Propagation ---
+
     def _on_settings_changed(self, settings) -> None:
         if self.camera_worker is not None:
             self.camera_worker.set_mirror(settings.mirror_camera)
+            self.camera_worker.set_tuning(settings.gesture_sensitivity, settings.cursor_smoothing)
+            if settings.mediapipe_model_path != self._active_model_path and settings.mediapipe_model_path:
+                self._active_model_path = settings.mediapipe_model_path
+                self.camera_worker.request_model_reload(settings.mediapipe_model_path)
             if settings.camera_index != self._active_camera_index and self.controller.camera_enabled:
                 self._start_camera()
 
+        if self.voice_worker is not None:
+            self.voice_worker.update_config(
+                language=settings.voice_language,
+                engine_mode=settings.voice_engine_mode,
+                wake_word_enabled=settings.wake_word_enabled,
+                wake_word=settings.wake_word,
+                min_confidence=settings.voice_confidence_threshold,
+            )
+            wake_cfg = (settings.wake_word_enabled, settings.wake_word)
+            if settings.voice_engine_mode != self._active_voice_mode or wake_cfg != self._active_wake_cfg:
+                self._active_voice_mode = settings.voice_engine_mode
+                self._active_wake_cfg = wake_cfg
+                self._start_voice()
+
     def closeEvent(self, event: QCloseEvent) -> None:
         self._stop_camera()
+        self._stop_voice()
         self.floating_hud.close()
         event.accept()

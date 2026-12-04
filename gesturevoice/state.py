@@ -1,52 +1,67 @@
-"""Central reactive state and Qt signal bus for GestureVoice frontend.
-
-Future AI backend modules (e.g., MediaPipe hand tracker, Whisper/SpeechRecognition,
-PyAutoGUI executor) can emit into or subscribe to AppController without changing UI code.
-"""
+"""Central reactive state, multimodal fusion coordinator, and Qt signal bus for GestureVoice."""
 
 from __future__ import annotations
+
+import threading
+import time
 
 from PySide6.QtCore import QObject, Signal
 
 from gesturevoice.models import ActivityEvent, AppSettings, CommandMapping, default_mappings
+from gesturevoice.services.gesture_engine import HandTrackingResult
+from gesturevoice.services.system_executor import SystemExecutor
 
 
 class AppController(QObject):
-    """Coordinates state across Dashboard, Views, Camera, Voice, and Floating HUD."""
+    """Coordinates live Camera/Gesture AI, Microphone/Voice AI, OS Execution, Dashboard & HUD."""
 
     # Modality & lifecycle signals
     camera_enabled_changed = Signal(bool)
-    camera_status_changed = Signal(str, bool)      # (status_text, is_live)
+    camera_status_changed = Signal(str, bool)          # (status_text, is_live)
+    voice_status_changed = Signal(str, bool)           # (status_text, is_live)
     gesture_enabled_changed = Signal(bool)
     gesture_paused_changed = Signal(bool)
     voice_enabled_changed = Signal(bool)
+    os_control_enabled_changed = Signal(bool)
 
-    # Detection & execution signals (mocked now; ready for real AI backend later)
-    gesture_detected = Signal(str, str, float)     # (gesture_id, label, confidence)
-    voice_command_detected = Signal(str, str, float)  # (transcript, action, confidence)
+    # Live AI detection & execution signals
+    hand_tracked = Signal(object)                      # HandTrackingResult
+    gesture_detected = Signal(str, str, float)         # (gesture_id, label, confidence)
+    voice_command_detected = Signal(str, str, float)   # (transcript, action, confidence)
     system_stopped = Signal()
     screenshot_flash = Signal()
 
     # Data & configuration signals
-    activity_logged = Signal(object)               # ActivityEvent
+    activity_logged = Signal(object)                   # ActivityEvent
     mappings_changed = Signal()
-    settings_changed = Signal(object)              # AppSettings
-    hud_mode_requested = Signal(bool)              # True -> show mini HUD, False -> main dashboard
+    settings_changed = Signal(object)                  # AppSettings
+    hud_mode_requested = Signal(bool)                  # True -> mini HUD, False -> main dashboard
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self.settings = AppSettings()
         self.mappings: list[CommandMapping] = default_mappings()
         self.events: list[ActivityEvent] = []
+        self.executor = SystemExecutor()
 
         self._camera_enabled: bool = True
         self._camera_live: bool = False
+        self._voice_live: bool = False
         self._gesture_enabled: bool = True
         self._gesture_paused: bool = False
         self._voice_enabled: bool = True
+        self._os_control_enabled: bool = True          # Real OS mouse/scroll/apps/screenshot execution
+        self._speech_active: bool = False
+        self._gesture_busy: bool = False
+
         self._last_gesture: str = "Idle"
         self._last_voice: str = "Listening..."
         self._command_count: int = 0
+        self._vision_engine_name: str = "OpenCV Hand Tracker"
+
+        # Rate-limit continuous cursor log spam while still executing every frame smoothly
+        self._last_move_log_ts: float = 0.0
+        self._last_scroll_log_ts: float = 0.0
 
     # --- Properties ---
 
@@ -59,6 +74,10 @@ class AppController(QObject):
         return self._camera_live
 
     @property
+    def voice_live(self) -> bool:
+        return self._voice_live
+
+    @property
     def gesture_enabled(self) -> bool:
         return self._gesture_enabled
 
@@ -69,6 +88,14 @@ class AppController(QObject):
     @property
     def voice_enabled(self) -> bool:
         return self._voice_enabled
+
+    @property
+    def os_control_enabled(self) -> bool:
+        return self._os_control_enabled
+
+    @property
+    def vision_engine_name(self) -> str:
+        return self._vision_engine_name
 
     @property
     def last_gesture(self) -> str:
@@ -102,6 +129,28 @@ class AppController(QObject):
     def update_camera_status(self, text: str, is_live: bool) -> None:
         self._camera_live = is_live
         self.camera_status_changed.emit(text, is_live)
+
+    def update_voice_status(self, text: str, is_live: bool) -> None:
+        self._voice_live = is_live
+        self.voice_status_changed.emit(text, is_live)
+
+    def set_speech_active(self, active: bool) -> None:
+        self._speech_active = active
+
+    def set_os_control_enabled(self, enabled: bool) -> None:
+        if self._os_control_enabled == enabled:
+            return
+        self._os_control_enabled = enabled
+        self.os_control_enabled_changed.emit(enabled)
+        self.log_event(
+            ActivityEvent.create(
+                modality="system",
+                trigger="OS Control Mode",
+                action="LIVE system control enabled" if enabled else "Safe Preview mode (OS actions simulated)",
+                confidence=1.0,
+                status="executed" if enabled else "paused",
+            )
+        )
 
     def set_gesture_enabled(self, enabled: bool) -> None:
         if self._gesture_enabled == enabled:
@@ -156,9 +205,105 @@ class AppController(QObject):
             )
         )
 
-    # --- Simulated / AI Trigger Entrypoints ---
+    # --- Live AI Hand Tracking Pipeline ---
 
-    def trigger_gesture(self, gesture_id: str, confidence: float = 0.96) -> None:
+    def handle_hand_tracking(self, result: HandTrackingResult) -> None:
+        """Receive per-frame hand tracking output from CameraWorker and dispatch real OS control."""
+        self._vision_engine_name = result.engine_name
+        self.hand_tracked.emit(result)
+
+        if not self._gesture_enabled or not result.hand_present or not result.gesture_id:
+            self._gesture_busy = False
+            return
+
+        # Multimodal Fusion: Voice Priority pauses gesture execution while actively speaking
+        if self._speech_active and "Voice Priority" in self.settings.fusion_mode:
+            return
+
+        gid = result.gesture_id
+        mapping = self.find_mapping(gid)
+        if mapping is None or not mapping.enabled:
+            return
+
+        # 1. Open Palm (debounced rising edge toggles Pause / Resume)
+        if gid == "g_open_palm":
+            if result.discrete_trigger:
+                self.trigger_gesture("g_open_palm", result.confidence, from_live_camera=True)
+            return
+
+        if self._gesture_paused:
+            self._gesture_busy = False
+            return
+
+        # 2. Thumb + Index Pinch (debounced rising edge performs click)
+        if gid == "g_pinch_click":
+            if result.discrete_trigger:
+                self.trigger_gesture("g_pinch_click", result.confidence, from_live_camera=True)
+            return
+
+        # 3. Two Fingers Scroll
+        if gid == "g_two_fingers_up":
+            self._gesture_busy = True
+            if result.scroll_delta != 0:
+                self._last_gesture = "Two Fingers → Scroll up" if result.scroll_delta > 0 else "Two Fingers → Scroll down"
+                if self._os_control_enabled:
+                    action_msg = self.executor.scroll(result.scroll_delta)
+                else:
+                    action_msg = "[Preview] Scroll up" if result.scroll_delta > 0 else "[Preview] Scroll down"
+
+                now = time.perf_counter()
+                if now - self._last_scroll_log_ts > 0.75:
+                    self._last_scroll_log_ts = now
+                    self._command_count += 1
+                    self.gesture_detected.emit("g_two_fingers_up", result.gesture_label, result.confidence)
+                    self.log_event(
+                        ActivityEvent.create(
+                            modality="gesture",
+                            trigger="Two Fingers",
+                            action=action_msg,
+                            confidence=result.confidence,
+                            status="executed",
+                        )
+                    )
+            return
+
+        # 4. Index Finger (Continuous smooth cursor control)
+        if gid == "g_index_move" and result.pointer_xy is not None:
+            self._gesture_busy = True
+            nx, ny = result.pointer_xy
+            if self._os_control_enabled:
+                px, py = self.executor.move_cursor_normalized(nx, ny)
+                pos_note = f"Moved cursor → ({px}, {py})"
+            else:
+                pos_note = f"[Preview] Cursor → ({int(nx * 100)}%, {int(ny * 100)}%)"
+
+            self._last_gesture = "Index Finger → Moving cursor"
+            now = time.perf_counter()
+            if now - self._last_move_log_ts > 2.2:
+                self._last_move_log_ts = now
+                self._command_count += 1
+                self.gesture_detected.emit("g_index_move", "Index Finger", result.confidence)
+                self.log_event(
+                    ActivityEvent.create(
+                        modality="gesture",
+                        trigger="Index Finger",
+                        action=pos_note,
+                        confidence=result.confidence,
+                        status="executed",
+                    )
+                )
+            return
+
+        self._gesture_busy = False
+
+    # --- Discrete Gesture & Voice Triggers (used by BOTH Live AI & Simulator) ---
+
+    def trigger_gesture(
+        self,
+        gesture_id: str,
+        confidence: float = 0.96,
+        from_live_camera: bool = False,
+    ) -> None:
         """Process a detected (or simulated) hand gesture."""
         mapping = self.find_mapping(gesture_id)
         if not mapping:
@@ -188,7 +333,6 @@ class AppController(QObject):
             )
             return
 
-        # Open Palm toggles pause/resume safely
         if gesture_id == "g_open_palm":
             new_paused = not self._gesture_paused
             self._gesture_paused = new_paused
@@ -220,6 +364,18 @@ class AppController(QObject):
             )
             return
 
+        # Execute real OS action when LIVE mode is enabled (for live camera or explicit user triggers)
+        action_result = f"[Preview] {mapping.action}"
+        if self._os_control_enabled:
+            if gesture_id == "g_pinch_click":
+                action_result = self.executor.click_mouse()
+            elif gesture_id == "g_two_fingers_up":
+                action_result = self.executor.scroll(4)
+            elif gesture_id == "g_index_move":
+                action_result = "Cursor tracking ready (show index finger to webcam)" if not from_live_camera else mapping.action
+            else:
+                action_result = mapping.action
+
         self._last_gesture = f"{mapping.trigger} → {mapping.action}"
         self._command_count += 1
         self.gesture_detected.emit(gesture_id, mapping.trigger, confidence)
@@ -227,13 +383,18 @@ class AppController(QObject):
             ActivityEvent.create(
                 modality="gesture",
                 trigger=mapping.trigger,
-                action=f"[Simulated] {mapping.action}",
+                action=action_result,
                 confidence=confidence,
                 status="executed",
             )
         )
 
-    def trigger_voice_command(self, transcript: str, confidence: float = 0.94) -> None:
+    def trigger_voice_command(
+        self,
+        transcript: str,
+        confidence: float = 0.94,
+        source_backend: str = "",
+    ) -> None:
         """Process a recognized (or simulated) voice command transcript."""
         cleaned = transcript.strip()
         if not cleaned:
@@ -249,6 +410,10 @@ class AppController(QObject):
                     status="paused",
                 )
             )
+            return
+
+        # Multimodal Fusion: Gesture Priority ignores voice while actively scrolling/dragging
+        if self._gesture_busy and "Gesture Priority" in self.settings.fusion_mode:
             return
 
         lower = cleaned.lower()
@@ -279,13 +444,14 @@ class AppController(QObject):
 
         if matched_mapping.id == "v_stop":
             self._last_gesture = "Stopped"
-            self.voice_command_detected.emit(cleaned, matched_mapping.action, confidence)
+            msg = self.executor.stop_operation() if self._os_control_enabled else "[Preview] Stopped current operation"
+            self.voice_command_detected.emit(cleaned, msg, confidence)
             self.system_stopped.emit()
             self.log_event(
                 ActivityEvent.create(
                     modality="voice",
                     trigger=f'"{cleaned}"',
-                    action="[Simulated] Stopped current operation",
+                    action=msg,
                     confidence=confidence,
                     status="stopped",
                 )
@@ -295,19 +461,28 @@ class AppController(QObject):
         if matched_mapping.id == "v_screenshot":
             self.screenshot_flash.emit()
 
-        self.voice_command_detected.emit(cleaned, matched_mapping.action, confidence)
+        if self._os_control_enabled:
+            try:
+                action_result = self.executor.execute_voice_action(matched_mapping.id, matched_mapping.action, cleaned)
+            except Exception as exc:
+                action_result = f"Execution error: {exc}"
+        else:
+            action_result = f"[Preview] {matched_mapping.action}"
+
+        tag = f" ({source_backend})" if source_backend else ""
+        self.voice_command_detected.emit(cleaned, action_result, confidence)
         self.log_event(
             ActivityEvent.create(
                 modality="voice",
-                trigger=f'"{cleaned}"',
-                action=f"[Simulated] {matched_mapping.action}",
+                trigger=f'"{cleaned}"{tag}',
+                action=action_result,
                 confidence=confidence,
                 status="executed",
             )
         )
 
     def trigger_fusion_demo(self) -> None:
-        """Simulate camera + voice working together simultaneously."""
+        """Demonstrate camera + voice working together simultaneously."""
         if not self._gesture_enabled:
             self.set_gesture_enabled(True)
         if self._gesture_paused:
@@ -319,33 +494,49 @@ class AppController(QObject):
         self._last_voice = '"Take a screenshot"'
         self._command_count += 1
         self.gesture_detected.emit("g_index_move", "Index Finger + Voice", 0.97)
-        self.voice_command_detected.emit("Take a screenshot", "Fusion capture at cursor region", 0.95)
         self.screenshot_flash.emit()
+
+        if self._os_control_enabled:
+            result_msg = self.executor.take_screenshot()
+        else:
+            result_msg = "[Preview] Captured targeted screen region"
+
+        self.voice_command_detected.emit("Take a screenshot", result_msg, 0.96)
         self.log_event(
             ActivityEvent.create(
                 modality="fusion",
                 trigger='Index Finger + "Take a screenshot"',
-                action="[Simulated] Captured targeted screen region",
+                action=result_msg,
                 confidence=0.96,
                 status="executed",
             )
         )
 
     def stop_all_operations(self) -> None:
-        """Emergency/manual stop for active simulated actions."""
+        """Emergency/manual stop for active operations."""
         self._last_gesture = "Idle (Stopped)"
+        msg = self.executor.stop_operation() if self._os_control_enabled else "Halted active preview operations"
         self.system_stopped.emit()
         self.log_event(
             ActivityEvent.create(
                 modality="system",
                 trigger="Stop Control",
-                action="Halted active operations",
+                action=msg,
                 confidence=1.0,
                 status="stopped",
             )
         )
 
-    # --- Mapping CRUD ---
+    # --- Mapping Helpers & CRUD ---
+
+    def voice_command_phrases(self) -> list[str]:
+        phrases: list[str] = []
+        for m in self.mappings:
+            if m.modality == "voice" and m.enabled:
+                p = m.trigger.replace("Say ", "").replace("say ", "").strip('"').strip("'")
+                if p:
+                    phrases.append(p)
+        return phrases
 
     def find_mapping(self, mapping_id: str) -> CommandMapping | None:
         for m in self.mappings:

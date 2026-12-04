@@ -66,7 +66,7 @@ class DashboardView(QWidget):
         self.count_card = StatusMetricCard(
             "Commands Executed",
             "0",
-            "Simulated frontend actions",
+            "Live gesture & voice actions",
             COLORS["accent_vision"],
         )
 
@@ -97,10 +97,12 @@ class DashboardView(QWidget):
         controller.gesture_enabled_changed.connect(self._refresh_kpis)
         controller.gesture_paused_changed.connect(self._refresh_kpis)
         controller.voice_enabled_changed.connect(self._refresh_kpis)
+        controller.os_control_enabled_changed.connect(self._refresh_kpis)
         controller.gesture_detected.connect(self._refresh_kpis)
         controller.voice_command_detected.connect(self._refresh_kpis)
         controller.system_stopped.connect(self._refresh_kpis)
         controller.camera_status_changed.connect(self._on_camera_status)
+        controller.voice_status_changed.connect(self._refresh_kpis)
 
     def _on_camera_status(self, status_text: str, is_live: bool) -> None:
         self.camera_card.on_camera_status(status_text, is_live)
@@ -135,8 +137,9 @@ class DashboardView(QWidget):
             self.fusion_card.set_state("Standby", "All input engines paused", COLORS["text_muted"])
 
         # Counter KPI
+        mode_tag = "OS Control LIVE" if c.os_control_enabled else "Safe Preview mode"
         self.count_card.set_state(
             str(c.command_count),
-            "Live triggers this session",
-            COLORS["accent_fusion"] if c.command_count > 0 else COLORS["accent_vision"],
+            mode_tag,
+            COLORS["accent_fusion"] if c.os_control_enabled else COLORS["accent_warning"],
         )

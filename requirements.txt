@@ -1,3 +1,10 @@
 PySide6-Essentials>=6.8.0
 opencv-python>=4.10.0
 numpy>=2.0.0
+mediapipe>=0.10.20
+SpeechRecognition>=3.10.0
+sounddevice>=0.5.0
+pyautogui>=0.9.54
+Pillow>=10.0.0
+pynput>=1.7.7
+truststore>=0.10.0

@@ -6,11 +6,13 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QFileDialog,
     QFormLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QPushButton,
     QScrollArea,
     QSlider,
     QSpinBox,
@@ -82,11 +84,25 @@ class SettingsView(QWidget):
         self.smooth_slider, smooth_row = self._make_slider(s.cursor_smoothing, "%")
         self.smooth_slider.valueChanged.connect(lambda v: controller.update_settings(cursor_smoothing=v))
 
+        # Optional MediaPipe .task model picker (upgrades OpenCV fallback -> MediaPipe 21-pt AI)
+        model_wrap = QWidget()
+        model_row = QHBoxLayout(model_wrap)
+        model_row.setContentsMargins(0, 0, 0, 0)
+        model_row.setSpacing(8)
+        self.model_input = QLineEdit(s.mediapipe_model_path)
+        self.model_input.setPlaceholderText("Optional: path to MediaPipe hand_landmarker.task (else OpenCV Tracker)")
+        self.model_input.setReadOnly(True)
+        browse_btn = QPushButton("Browse .task...")
+        browse_btn.clicked.connect(self._browse_model)
+        model_row.addWidget(self.model_input, 1)
+        model_row.addWidget(browse_btn)
+
         cam_form.addRow("Camera Device Index:", self.camera_index_spin)
         cam_form.addRow("Preview Orientation:", self.mirror_chk)
         cam_form.addRow("Vision HUD Overlay:", self.overlay_chk)
         cam_form.addRow("Gesture Sensitivity:", sens_row)
         cam_form.addRow("Cursor Smoothing:", smooth_row)
+        cam_form.addRow("MediaPipe Model:", model_wrap)
         cam_layout.addLayout(cam_form)
         layout.addWidget(cam_card)
 
@@ -109,6 +125,17 @@ class SettingsView(QWidget):
         self.lang_combo.setCurrentText(s.voice_language)
         self.lang_combo.currentTextChanged.connect(lambda v: controller.update_settings(voice_language=v))
 
+        self.voice_engine_combo = QComboBox()
+        self.voice_engine_combo.addItems(
+            [
+                "Auto (Offline SAPI + Google)",
+                "Windows SAPI (Offline Only)",
+                "Google Speech (Online Only)",
+            ]
+        )
+        self.voice_engine_combo.setCurrentText(s.voice_engine_mode)
+        self.voice_engine_combo.currentTextChanged.connect(lambda v: controller.update_settings(voice_engine_mode=v))
+
         self.wake_chk = QCheckBox("Require wake word before executing voice commands")
         self.wake_chk.setChecked(s.wake_word_enabled)
         self.wake_chk.toggled.connect(lambda v: controller.update_settings(wake_word_enabled=v))
@@ -121,6 +148,7 @@ class SettingsView(QWidget):
             lambda v: controller.update_settings(voice_confidence_threshold=v)
         )
 
+        voice_form.addRow("Speech Backend:", self.voice_engine_combo)
         voice_form.addRow("Recognition Language:", self.lang_combo)
         voice_form.addRow("Wake Word Guard:", self.wake_chk)
         voice_form.addRow("Wake Word Phrase:", self.wake_input)
@@ -162,6 +190,17 @@ class SettingsView(QWidget):
         layout.addWidget(hud_card)
 
         layout.addStretch()
+
+    def _browse_model(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select MediaPipe HandLandmarker Model",
+            "",
+            "MediaPipe Task Model (*.task);;All Files (*.*)",
+        )
+        if path:
+            self.model_input.setText(path)
+            self.controller.update_settings(mediapipe_model_path=path)
 
     def _make_slider(
         self, initial: int, suffix: str, minimum: int = 10, maximum: int = 100

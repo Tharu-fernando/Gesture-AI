@@ -56,14 +56,16 @@ class ActivityEvent:
 
 @dataclass
 class AppSettings:
-    """User-configurable frontend & future-backend settings."""
+    """User-configurable frontend & AI backend settings."""
 
     camera_index: int = 0
     mirror_camera: bool = True
     show_overlay_hud: bool = True
     gesture_sensitivity: int = 75          # 1-100
     cursor_smoothing: int = 60             # 1-100
+    mediapipe_model_path: str = ""
     voice_language: str = "English (US)"
+    voice_engine_mode: str = "Auto (Offline SAPI + Google)"
     wake_word_enabled: bool = False
     wake_word: str = "Hey GestureVoice"
     voice_confidence_threshold: int = 70   # 1-100
