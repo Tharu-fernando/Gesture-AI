@@ -14,6 +14,30 @@ A full-stack Python desktop application built with **PySide6**, **OpenCV**, **Me
 | **Say "Take a screenshot"** | Captures the desktop to `~/Pictures/GestureVoice Screenshots/` |
 | **Say "Play music"** | Opens Spotify / Windows Media Player & toggles playback |
 | **Say "Stop"** | Stops the current operation / pauses media playback |
+| **Slide two fingers left / right** | Scrolls sideways (the first movement locks up/down vs left/right) |
+| **Say "Search for …"** | Web search in your browser, e.g. "Search YouTube for lo-fi music", "Google weather tomorrow" |
+| **Say "Open YouTube" / "Go to …"** | Opens a website (YouTube, Gmail, GitHub, Wikipedia, … or any spoken domain) |
+| **Say "Go back" / "New tab" / "Refresh" / "Scroll down"** | Browses the active browser window |
+| **Say "Open Paint"** | Opens MS Paint; Draw Mode gestures switch on while Paint is the active window |
+
+### Draw Mode (MS Paint)
+
+Active automatically while Paint is the foreground window (Settings → Paint Draw Mode: Auto / Always on / Off).
+
+| Gesture | Action |
+|---|---|
+| Point (index finger) | Move the pen without drawing |
+| Pinch thumb + index **and hold** while moving | Draw (pen down) — open your fingers to lift the pen |
+| Hold three fingers up (~0.4 s) | Undo last stroke (Ctrl+Z) |
+| Two fingers | Scroll / pan the canvas |
+| Open palm (hold) | Pause / resume (also lifts the pen) |
+
+Voice in Paint: "Undo", "Redo", "Bigger brush", "Smaller brush", "Save drawing".
+
+### Small / Far-Away Hands
+
+**Settings → Small Hands → Small-Hand Boost** (on by default) re-runs MediaPipe detection on a zoomed crop
+whenever the full frame finds no hand, so children's hands or users sitting far from the webcam are tracked.
 
 ### Architecture Highlights
 
@@ -31,10 +55,23 @@ A full-stack Python desktop application built with **PySide6**, **OpenCV**, **Me
 
 ## Quick Start
 
+Requires **Python 3.12** (MediaPipe does not yet support every newer Python release) on Windows.
+
+From the project folder:
+
 ```powershell
-cd C:\Users\tharu\.gemini\antigravity\scratch\gesturevoice
+# 1. Create a virtual environment (use the full path to python.exe if it isn't on PATH)
+python -m venv .venv
+
+# 2. Install dependencies
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+
+# 3. Run
 .\.venv\Scripts\python.exe main.py
 ```
+
+After the first setup, only step 3 is needed.
 
 ## Optional: Upgrade to MediaPipe 21-Point Neural Hand Tracking
 

@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from gesturevoice.services.voice_intents import SEARCH_ENGINES
 from gesturevoice.state import AppController
 
 
@@ -97,11 +98,38 @@ class SettingsView(QWidget):
         model_row.addWidget(self.model_input, 1)
         model_row.addWidget(browse_btn)
 
+        self.small_hand_chk = QCheckBox("Small-Hand Boost — zoom in to detect small or far-away hands")
+        self.small_hand_chk.setToolTip(
+            "When no hand is found in the full frame, re-check a zoomed crop around where the hand was last "
+            "seen (or the left/right halves). Helps children's hands and users sitting far from the webcam."
+        )
+        self.small_hand_chk.setChecked(s.small_hand_boost)
+        self.small_hand_chk.toggled.connect(lambda v: controller.update_settings(small_hand_boost=v))
+
+        self.natural_swipe_chk = QCheckBox("Natural swipe — page content follows your hand (touchscreen style)")
+        self.natural_swipe_chk.setToolTip(
+            "Off: sliding two fingers right scrolls right. On: sliding right drags the content right (scrolls left)."
+        )
+        self.natural_swipe_chk.setChecked(s.natural_swipe)
+        self.natural_swipe_chk.toggled.connect(lambda v: controller.update_settings(natural_swipe=v))
+
+        self.draw_mode_combo = QComboBox()
+        self.draw_mode_combo.addItems(["Auto (when Paint is active)", "Always on", "Off"])
+        self.draw_mode_combo.setCurrentText(s.draw_mode)
+        self.draw_mode_combo.setToolTip(
+            "Draw Mode gestures: point = move pen, pinch & hold = draw, three fingers held = undo, "
+            "two fingers = scroll, open palm = pause."
+        )
+        self.draw_mode_combo.currentTextChanged.connect(lambda v: controller.update_settings(draw_mode=v))
+
         cam_form.addRow("Camera Device Index:", self.camera_index_spin)
         cam_form.addRow("Preview Orientation:", self.mirror_chk)
         cam_form.addRow("Vision HUD Overlay:", self.overlay_chk)
         cam_form.addRow("Gesture Sensitivity:", sens_row)
         cam_form.addRow("Cursor Smoothing:", smooth_row)
+        cam_form.addRow("Small Hands:", self.small_hand_chk)
+        cam_form.addRow("Sideways Swipe:", self.natural_swipe_chk)
+        cam_form.addRow("Paint Draw Mode:", self.draw_mode_combo)
         cam_form.addRow("MediaPipe Model:", model_wrap)
         cam_layout.addLayout(cam_form)
         layout.addWidget(cam_card)
@@ -155,6 +183,50 @@ class SettingsView(QWidget):
         voice_form.addRow("Min Voice Confidence:", voice_conf_row)
         voice_layout.addLayout(voice_form)
         layout.addWidget(voice_card)
+
+        # --- Web Search & Browsing Card ---
+        web_card = QFrame()
+        web_card.setObjectName("Card")
+        web_layout = QVBoxLayout(web_card)
+        web_layout.setContentsMargins(16, 14, 16, 16)
+        web_layout.setSpacing(10)
+
+        web_title = QLabel("Web Search & Browsing (Voice)")
+        web_title.setObjectName("SectionTitle")
+        web_layout.addWidget(web_title)
+
+        web_form = QFormLayout()
+        web_form.setSpacing(12)
+
+        self.search_engine_combo = QComboBox()
+        self.search_engine_combo.addItems(list(SEARCH_ENGINES.keys()))
+        self.search_engine_combo.setCurrentText(s.web_search_engine)
+        self.search_engine_combo.currentTextChanged.connect(
+            lambda v: controller.update_settings(web_search_engine=v)
+        )
+
+        self.browser_combo = QComboBox()
+        self.browser_combo.addItems(["System default", "Google Chrome", "Microsoft Edge", "Mozilla Firefox", "Brave"])
+        self.browser_combo.setCurrentText(s.web_browser)
+        self.browser_combo.currentTextChanged.connect(lambda v: controller.update_settings(web_browser=v))
+
+        web_form.addRow("Default Search Engine:", self.search_engine_combo)
+        web_form.addRow("Open Pages In:", self.browser_combo)
+        web_layout.addLayout(web_form)
+
+        web_help = QLabel(
+            'Search: "Search for pizza near me" · "Search YouTube for lo-fi music" · "Google weather tomorrow" · '
+            '"Play cooking videos on YouTube"\n'
+            'Open sites: "Open YouTube" · "Go to GitHub" · "Open Gmail" · "Go to bbc.co.uk"\n'
+            'Browse: "Go back" · "Go forward" · "Refresh" · "New tab" · "Close tab" · "Next tab" · '
+            '"Scroll down" · "Zoom in" · "Full screen"\n'
+            "Free-form searches need the Google Speech backend (online); site names and browsing phrases "
+            "also work offline with Windows SAPI."
+        )
+        web_help.setObjectName("MutedLabel")
+        web_help.setWordWrap(True)
+        web_layout.addWidget(web_help)
+        layout.addWidget(web_card)
 
         # --- Fusion & Mini HUD Card ---
         hud_card = QFrame()
