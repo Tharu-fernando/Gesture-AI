@@ -1,0 +1,181 @@
+"""Settings & calibration view for Vision, Voice, Fusion, and Floating HUD preferences."""
+
+from __future__ import annotations
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QFormLayout,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QScrollArea,
+    QSlider,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
+)
+
+from gesturevoice.state import AppController
+
+
+class SettingsView(QWidget):
+    """Frontend configuration panel (automatically syncs to camera, HUD, and voice UI)."""
+
+    def __init__(self, controller: AppController, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.controller = controller
+        s = controller.settings
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        outer.addWidget(scroll)
+
+        body = QWidget()
+        scroll.setWidget(body)
+        layout = QVBoxLayout(body)
+        layout.setContentsMargins(20, 18, 20, 20)
+        layout.setSpacing(14)
+
+        title = QLabel("System Settings & Calibration")
+        title.setObjectName("PageTitle")
+        subtitle = QLabel("Tune webcam source, gesture smoothing, voice listener options, and Mini HUD appearance")
+        subtitle.setObjectName("MutedLabel")
+        layout.addWidget(title)
+        layout.addWidget(subtitle)
+
+        # --- Vision & Camera Card ---
+        cam_card = QFrame()
+        cam_card.setObjectName("Card")
+        cam_layout = QVBoxLayout(cam_card)
+        cam_layout.setContentsMargins(16, 14, 16, 16)
+        cam_layout.setSpacing(10)
+
+        cam_title = QLabel("Vision & Webcam Configuration")
+        cam_title.setObjectName("SectionTitle")
+        cam_layout.addWidget(cam_title)
+
+        cam_form = QFormLayout()
+        cam_form.setSpacing(12)
+
+        self.camera_index_spin = QSpinBox()
+        self.camera_index_spin.setRange(0, 5)
+        self.camera_index_spin.setValue(s.camera_index)
+        self.camera_index_spin.valueChanged.connect(lambda v: controller.update_settings(camera_index=v))
+
+        self.mirror_chk = QCheckBox("Mirror webcam feed horizontally (natural selfie view)")
+        self.mirror_chk.setChecked(s.mirror_camera)
+        self.mirror_chk.toggled.connect(lambda v: controller.update_settings(mirror_camera=v))
+
+        self.overlay_chk = QCheckBox("Show HUD reticle, FPS badge, and gesture overlay on camera")
+        self.overlay_chk.setChecked(s.show_overlay_hud)
+        self.overlay_chk.toggled.connect(lambda v: controller.update_settings(show_overlay_hud=v))
+
+        self.sens_slider, sens_row = self._make_slider(s.gesture_sensitivity, "%")
+        self.sens_slider.valueChanged.connect(lambda v: controller.update_settings(gesture_sensitivity=v))
+
+        self.smooth_slider, smooth_row = self._make_slider(s.cursor_smoothing, "%")
+        self.smooth_slider.valueChanged.connect(lambda v: controller.update_settings(cursor_smoothing=v))
+
+        cam_form.addRow("Camera Device Index:", self.camera_index_spin)
+        cam_form.addRow("Preview Orientation:", self.mirror_chk)
+        cam_form.addRow("Vision HUD Overlay:", self.overlay_chk)
+        cam_form.addRow("Gesture Sensitivity:", sens_row)
+        cam_form.addRow("Cursor Smoothing:", smooth_row)
+        cam_layout.addLayout(cam_form)
+        layout.addWidget(cam_card)
+
+        # --- Voice Engine Card ---
+        voice_card = QFrame()
+        voice_card.setObjectName("Card")
+        voice_layout = QVBoxLayout(voice_card)
+        voice_layout.setContentsMargins(16, 14, 16, 16)
+        voice_layout.setSpacing(10)
+
+        voice_title = QLabel("Voice Command Engine")
+        voice_title.setObjectName("SectionTitle")
+        voice_layout.addWidget(voice_title)
+
+        voice_form = QFormLayout()
+        voice_form.setSpacing(12)
+
+        self.lang_combo = QComboBox()
+        self.lang_combo.addItems(["English (US)", "English (UK)", "English (India)", "Spanish", "German", "French"])
+        self.lang_combo.setCurrentText(s.voice_language)
+        self.lang_combo.currentTextChanged.connect(lambda v: controller.update_settings(voice_language=v))
+
+        self.wake_chk = QCheckBox("Require wake word before executing voice commands")
+        self.wake_chk.setChecked(s.wake_word_enabled)
+        self.wake_chk.toggled.connect(lambda v: controller.update_settings(wake_word_enabled=v))
+
+        self.wake_input = QLineEdit(s.wake_word)
+        self.wake_input.textChanged.connect(lambda v: controller.update_settings(wake_word=v))
+
+        self.voice_conf_slider, voice_conf_row = self._make_slider(s.voice_confidence_threshold, "%")
+        self.voice_conf_slider.valueChanged.connect(
+            lambda v: controller.update_settings(voice_confidence_threshold=v)
+        )
+
+        voice_form.addRow("Recognition Language:", self.lang_combo)
+        voice_form.addRow("Wake Word Guard:", self.wake_chk)
+        voice_form.addRow("Wake Word Phrase:", self.wake_input)
+        voice_form.addRow("Min Voice Confidence:", voice_conf_row)
+        voice_layout.addLayout(voice_form)
+        layout.addWidget(voice_card)
+
+        # --- Fusion & Mini HUD Card ---
+        hud_card = QFrame()
+        hud_card.setObjectName("Card")
+        hud_layout = QVBoxLayout(hud_card)
+        hud_layout.setContentsMargins(16, 14, 16, 16)
+        hud_layout.setSpacing(10)
+
+        hud_title = QLabel("Multimodal Fusion & Mini Floating HUD")
+        hud_title.setObjectName("SectionTitle")
+        hud_layout.addWidget(hud_title)
+
+        hud_form = QFormLayout()
+        hud_form.setSpacing(12)
+
+        self.fusion_combo = QComboBox()
+        self.fusion_combo.addItems(
+            [
+                "Simultaneous (Camera + Voice)",
+                "Voice Priority (Pause gestures while speaking)",
+                "Gesture Priority (Ignore voice during drag/scroll)",
+            ]
+        )
+        self.fusion_combo.setCurrentText(s.fusion_mode)
+        self.fusion_combo.currentTextChanged.connect(lambda v: controller.update_settings(fusion_mode=v))
+
+        self.opacity_slider, opacity_row = self._make_slider(s.hud_opacity, "%", minimum=55, maximum=100)
+        self.opacity_slider.valueChanged.connect(lambda v: controller.update_settings(hud_opacity=v))
+
+        hud_form.addRow("Fusion Coordination:", self.fusion_combo)
+        hud_form.addRow("Floating HUD Opacity:", opacity_row)
+        hud_layout.addLayout(hud_form)
+        layout.addWidget(hud_card)
+
+        layout.addStretch()
+
+    def _make_slider(
+        self, initial: int, suffix: str, minimum: int = 10, maximum: int = 100
+    ) -> tuple[QSlider, QWidget]:
+        wrap = QWidget()
+        row = QHBoxLayout(wrap)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(10)
+        slider = QSlider(Qt.Orientation.Horizontal)
+        slider.setRange(minimum, maximum)
+        slider.setValue(initial)
+        val_lbl = QLabel(f"{initial}{suffix}")
+        val_lbl.setFixedWidth(44)
+        slider.valueChanged.connect(lambda v: val_lbl.setText(f"{v}{suffix}"))
+        row.addWidget(slider, 1)
+        row.addWidget(val_lbl)
+        return slider, wrap

@@ -1,0 +1,231 @@
+"""Voice command engine panel with live animated waveform visualizer and transcript display."""
+
+from __future__ import annotations
+
+import math
+import time
+
+from PySide6.QtCore import QRectF, Qt, QTimer
+from PySide6.QtGui import QColor, QLinearGradient, QPainter
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QProgressBar,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from gesturevoice.state import AppController
+from gesturevoice.theme import COLORS
+
+
+class _WaveformVisualizer(QWidget):
+    """Smooth animated audio bar visualizer that bursts when a voice command is triggered."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setMinimumHeight(76)
+        self.setMaximumHeight(92)
+        self._active = True
+        self._energy = 0.22
+        self._burst_until = 0.0
+        self._bar_count = 32
+
+        self._timer = QTimer(self)
+        self._timer.setInterval(33)
+        self._timer.timeout.connect(self.update)
+        self._timer.start()
+
+    def set_listening(self, listening: bool) -> None:
+        self._active = listening
+        self.update()
+
+    def pulse_speech(self, duration: float = 1.6) -> None:
+        self._burst_until = time.perf_counter() + duration
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        rect = QRectF(self.rect())
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#0B1120"))
+        painter.drawRoundedRect(rect, 10, 10)
+
+        now = time.perf_counter()
+        in_burst = self._active and now < self._burst_until
+        target_energy = 0.92 if in_burst else (0.24 if self._active else 0.06)
+        self._energy += (target_energy - self._energy) * 0.16
+
+        pad_x = 16.0
+        usable_w = rect.width() - pad_x * 2
+        slot_w = usable_w / self._bar_count
+        bar_w = max(3.0, slot_w * 0.56)
+        mid_y = rect.center().y()
+        max_h = rect.height() * 0.72
+
+        grad = QLinearGradient(0, 0, rect.width(), 0)
+        if self._active:
+            grad.setColorAt(0.0, QColor("#22D3EE"))
+            grad.setColorAt(0.5, QColor("#A78BFA"))
+            grad.setColorAt(1.0, QColor("#34D399"))
+        else:
+            grad.setColorAt(0.0, QColor("#334155"))
+            grad.setColorAt(1.0, QColor("#475569"))
+
+        painter.setBrush(grad)
+
+        for i in range(self._bar_count):
+            norm = (i / (self._bar_count - 1)) * 2.0 - 1.0  # -1..1
+            envelope = math.exp(-(norm * norm) * 2.2)
+            wave = (
+                0.55 * math.sin(now * (9.5 if in_burst else 3.8) + i * 0.55)
+                + 0.45 * math.cos(now * 6.2 - i * 0.35)
+            )
+            amp = max(0.08, (0.38 + 0.62 * abs(wave)) * envelope * self._energy)
+            h = max(4.0, amp * max_h)
+            x = pad_x + i * slot_w + (slot_w - bar_w) / 2.0
+            bar_rect = QRectF(x, mid_y - h / 2.0, bar_w, h)
+            painter.drawRoundedRect(bar_rect, bar_w / 2.0, bar_w / 2.0)
+
+        painter.end()
+
+
+class VoiceEngineCard(QFrame):
+    """Voice recognition status card with waveform, transcript bubble, and custom voice tester."""
+
+    def __init__(self, controller: AppController, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.controller = controller
+        self.setObjectName("Card")
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 14, 16, 16)
+        layout.setSpacing(12)
+
+        # Header
+        header = QHBoxLayout()
+        title_col = QVBoxLayout()
+        title_col.setSpacing(2)
+        title = QLabel("Voice Engine")
+        title.setObjectName("SectionTitle")
+        self.subtitle = QLabel("Always listening  •  English (US)")
+        self.subtitle.setObjectName("MutedLabel")
+        title_col.addWidget(title)
+        title_col.addWidget(self.subtitle)
+        header.addLayout(title_col, 1)
+
+        self.mic_btn = QPushButton("Mic: On")
+        self.mic_btn.setObjectName("VoiceButton")
+        self.mic_btn.setCheckable(True)
+        self.mic_btn.setChecked(controller.voice_enabled)
+        self.mic_btn.clicked.connect(self._on_mic_toggled)
+        header.addWidget(self.mic_btn)
+        layout.addLayout(header)
+
+        # Animated waveform
+        self.waveform = _WaveformVisualizer(self)
+        layout.addWidget(self.waveform)
+
+        # Live transcript & matched action card
+        transcript_box = QFrame()
+        transcript_box.setObjectName("SubCard")
+        t_layout = QVBoxLayout(transcript_box)
+        t_layout.setContentsMargins(12, 10, 12, 10)
+        t_layout.setSpacing(4)
+
+        top_row = QHBoxLayout()
+        heard_lbl = QLabel("LAST TRANSCRIPT")
+        heard_lbl.setStyleSheet(f"color: {COLORS['accent_voice']}; font-size: 10px; font-weight: 700;")
+        self.confidence_lbl = QLabel("Confidence: —")
+        self.confidence_lbl.setObjectName("MutedLabel")
+        top_row.addWidget(heard_lbl)
+        top_row.addStretch()
+        top_row.addWidget(self.confidence_lbl)
+        t_layout.addLayout(top_row)
+
+        self.transcript_lbl = QLabel('Waiting for voice command… try "Open Chrome"')
+        self.transcript_lbl.setStyleSheet("font-size: 15px; font-weight: 600;")
+        self.transcript_lbl.setWordWrap(True)
+        t_layout.addWidget(self.transcript_lbl)
+
+        self.action_lbl = QLabel("Matched Action: Ready")
+        self.action_lbl.setStyleSheet(f"color: {COLORS['accent_fusion']}; font-size: 12px;")
+        t_layout.addWidget(self.action_lbl)
+
+        self.confidence_bar = QProgressBar()
+        self.confidence_bar.setRange(0, 100)
+        self.confidence_bar.setValue(0)
+        self.confidence_bar.setTextVisible(False)
+        self.confidence_bar.setFixedHeight(5)
+        self.confidence_bar.setStyleSheet(
+            f"""
+            QProgressBar {{ background-color: #0B1120; border: none; border-radius: 2px; }}
+            QProgressBar::chunk {{ background-color: {COLORS['accent_voice']}; border-radius: 2px; }}
+            """
+        )
+        t_layout.addWidget(self.confidence_bar)
+        layout.addWidget(transcript_box)
+
+        # Custom voice phrase simulator input
+        input_row = QHBoxLayout()
+        input_row.setSpacing(8)
+        self.voice_input = QLineEdit()
+        self.voice_input.setMinimumWidth(0)
+        self.voice_input.setPlaceholderText('Test command (e.g. "Open Chrome")...')
+        self.voice_input.returnPressed.connect(self._send_custom_phrase)
+        send_btn = QPushButton("Speak")
+        send_btn.clicked.connect(self._send_custom_phrase)
+        input_row.addWidget(self.voice_input, 1)
+        input_row.addWidget(send_btn)
+        layout.addLayout(input_row)
+
+        # Wire controller signals
+        controller.voice_enabled_changed.connect(self._sync_voice_state)
+        controller.voice_command_detected.connect(self._on_voice_detected)
+        controller.system_stopped.connect(self._on_system_stopped)
+        controller.settings_changed.connect(self._sync_settings)
+
+    def _on_mic_toggled(self, checked: bool) -> None:
+        self.controller.set_voice_enabled(checked)
+
+    def _send_custom_phrase(self) -> None:
+        phrase = self.voice_input.text().strip()
+        if phrase:
+            self.controller.trigger_voice_command(phrase, confidence=0.95)
+            self.voice_input.clear()
+
+    def _sync_voice_state(self, enabled: bool) -> None:
+        self.mic_btn.blockSignals(True)
+        self.mic_btn.setChecked(enabled)
+        self.mic_btn.setText("Mic: On" if enabled else "Mic: Muted")
+        self.mic_btn.blockSignals(False)
+        self.waveform.set_listening(enabled)
+        if not enabled:
+            self.action_lbl.setText("Microphone muted — voice commands paused")
+            self.action_lbl.setStyleSheet(f"color: {COLORS['accent_warning']}; font-size: 12px;")
+        else:
+            self.action_lbl.setText("Listening for voice commands...")
+            self.action_lbl.setStyleSheet(f"color: {COLORS['accent_fusion']}; font-size: 12px;")
+
+    def _on_voice_detected(self, transcript: str, action: str, confidence: float) -> None:
+        pct = int(confidence * 100)
+        self.waveform.pulse_speech(1.8)
+        self.transcript_lbl.setText(f'“{transcript}”')
+        self.confidence_lbl.setText(f"Confidence: {pct}%")
+        self.confidence_bar.setValue(pct)
+        self.action_lbl.setText(f"Matched Action: {action}")
+        color = COLORS["accent_danger"] if "stop" in action.lower() else COLORS["accent_fusion"]
+        self.action_lbl.setStyleSheet(f"color: {color}; font-size: 12px; font-weight: 600;")
+
+    def _on_system_stopped(self) -> None:
+        self.action_lbl.setText("Matched Action: Current operation stopped")
+        self.action_lbl.setStyleSheet(f"color: {COLORS['accent_danger']}; font-size: 12px; font-weight: 600;")
+
+    def _sync_settings(self, settings) -> None:
+        mode = f'Wake word "{settings.wake_word}"' if settings.wake_word_enabled else "Always listening"
+        self.subtitle.setText(f"{mode}  •  {settings.voice_language}")
