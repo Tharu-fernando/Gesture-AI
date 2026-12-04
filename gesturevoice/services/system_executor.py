@@ -7,6 +7,7 @@ import os
 import platform
 import shutil
 import subprocess
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -24,6 +25,35 @@ _VK_VOLUME_UP = 0xAF
 _VK_MEDIA_STOP = 0xB2
 _VK_MEDIA_PLAY_PAUSE = 0xB3
 _KEYEVENTF_KEYUP = 0x0002
+
+# Native Win32 SendInput mouse constants (reliable on Windows Desktop & File Explorer)
+_INPUT_MOUSE = 0
+_MOUSEEVENTF_LEFTDOWN = 0x0002
+_MOUSEEVENTF_LEFTUP = 0x0004
+
+
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", ctypes.c_long),
+        ("dy", ctypes.c_long),
+        ("mouseData", ctypes.c_ulong),
+        ("dwFlags", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class _INPUT_UNION(ctypes.Union):
+    _fields_ = [("mi", _MOUSEINPUT)]
+
+
+class _INPUT(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_ulong), ("union", _INPUT_UNION)]
+
+
+def _win32_mouse_flag(flags: int) -> None:
+    inp = _INPUT(type=_INPUT_MOUSE, union=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, 0, flags, 0, 0)))
+    ctypes.windll.user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT))
 
 
 class SystemExecutor:
@@ -54,9 +84,27 @@ class SystemExecutor:
         return x, y
 
     def click_mouse(self) -> str:
-        """Perform a primary left mouse click at the current cursor position."""
-        pyautogui.click(_pause=False)
+        """Perform a crisp native left click (works reliably on Desktop & File Explorer)."""
+        if self._is_windows:
+            _win32_mouse_flag(_MOUSEEVENTF_LEFTDOWN)
+            time.sleep(0.035)
+            _win32_mouse_flag(_MOUSEEVENTF_LEFTUP)
+        else:
+            pyautogui.click(_pause=False)
         return "Left mouse click executed"
+
+    def double_click_mouse(self) -> str:
+        """Perform a clean native double-click to open Desktop icons & File Explorer folders."""
+        if self._is_windows:
+            for idx in range(2):
+                _win32_mouse_flag(_MOUSEEVENTF_LEFTDOWN)
+                time.sleep(0.03)
+                _win32_mouse_flag(_MOUSEEVENTF_LEFTUP)
+                if idx == 0:
+                    time.sleep(0.075)
+        else:
+            pyautogui.doubleClick(_pause=False)
+        return "Double-click executed (open folder / item)"
 
     def scroll(self, ticks: int) -> str:
         """Scroll vertically. Positive ticks = scroll up, negative = scroll down."""

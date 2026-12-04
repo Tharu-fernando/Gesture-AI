@@ -356,7 +356,7 @@ class VoiceWorker(QThread):
         self,
         command_phrases: list[str],
         language: str = "English (US)",
-        engine_mode: str = "Auto (Offline SAPI + Google)",
+        engine_mode: str = "Auto (Google + Offline SAPI)",
         wake_word_enabled: bool = False,
         wake_word: str = "Hey GestureVoice",
         min_confidence: int = 70,
@@ -477,28 +477,27 @@ class VoiceWorker(QThread):
 
             text = ""
             conf = 0.0
-            backend = "Windows SAPI"
+            backend = "Google Speech"
             mode = self._engine_mode.lower()
 
-            if "google only" in mode:
+            if "offline only" in mode:
+                if self._sapi and self._sapi.available:
+                    text, conf = self._sapi.recognize_pcm(pcm_bytes, 16000)
+                    backend = "Windows SAPI"
+            elif "google only" in mode:
                 text, conf = self._recognize_google(pcm_bytes, 16000)
                 backend = "Google Speech"
-            elif "offline" in mode and "auto" not in mode:
-                if self._sapi and self._sapi.available:
-                    text, conf = self._sapi.recognize_pcm(pcm_bytes, 16000)
-                    backend = "Windows SAPI"
             else:
-                # Auto mode: instant offline Windows SAPI command grammar first, Google fallback
-                if self._sapi and self._sapi.available:
+                # Auto mode: modern Google Speech primary (accurate across all accents),
+                # with instant offline Windows SAPI fallback if internet is unavailable.
+                text, conf = self._recognize_google(pcm_bytes, 16000)
+                backend = "Google Speech"
+                if not text and self._sapi and self._sapi.available:
                     text, conf = self._sapi.recognize_pcm(pcm_bytes, 16000)
                     backend = "Windows SAPI"
-                if not text or conf < 0.42:
-                    g_text, g_conf = self._recognize_google(pcm_bytes, 16000)
-                    if g_text and g_conf >= conf:
-                        text, conf = g_text, g_conf
-                        backend = "Google Speech"
 
             if not text:
+                self.hypothesis_ready.emit("No clear words caught — speak a bit louder or use Hold to Speak")
                 continue
 
             # Map spoken alias back to canonical command (e.g. "Open Google Chrome" -> "Open Chrome")
@@ -508,13 +507,15 @@ class VoiceWorker(QThread):
             if backend == "Google Speech" and self._wake_word_enabled and self._wake_word.strip():
                 ww_low = self._wake_word.strip().lower()
                 if not text.lower().startswith(ww_low):
+                    self.hypothesis_ready.emit(f'Ignored "{text}" (say wake word "{self._wake_word}" first)')
                     continue
                 canonical = text[len(ww_low):].strip(" ,.:;-")
                 canonical = self._alias_map.get(canonical.lower(), canonical)
 
-            min_ratio = max(0.32, (self._min_confidence / 100.0) * 0.60)
+            # Google Speech often omits confidence (returns default 0.90); allow crisp command dispatch
+            min_ratio = max(0.32, (self._min_confidence / 100.0) * 0.55)
             if canonical and conf >= min_ratio:
-                self.transcript_ready.emit(canonical, max(0.55, min(0.99, conf)), backend)
+                self.transcript_ready.emit(canonical, max(0.60, min(0.99, conf)), backend)
 
         if self._sapi is not None:
             self._sapi.close()
@@ -552,8 +553,9 @@ class VoiceWorker(QThread):
                 except queue.Full:
                     pass
 
+        warmup_blocks = 0
         ambient_samples: list[float] = []
-        ambient_rms = 180.0
+        ambient_rms = 90.0
         speaking = False
         speech_frames: list[np.ndarray] = []
         silence_blocks = 0
@@ -582,19 +584,25 @@ class VoiceWorker(QThread):
 
                     mono = chunk.reshape(-1)
                     samples = mono.astype(np.float32)
-                    rms = float(np.sqrt(np.mean(samples * samples))) if samples.size else 0.0
+                    # AC-coupled RMS ignores DC offset
+                    ac = samples - float(np.mean(samples)) if samples.size else samples
+                    rms = float(np.sqrt(np.mean(ac * ac))) if ac.size else 0.0
 
-                    # Calibrate ambient noise floor over the first ~0.5s
+                    # Discard initial Realtek WASAPI startup zero blocks (~320ms)
+                    if warmup_blocks < 4:
+                        warmup_blocks += 1
+                        continue
+
+                    # Calibrate ambient noise floor over the next ~0.5s
                     if len(ambient_samples) < 6:
                         ambient_samples.append(rms)
-                        ambient_rms = max(40.0, float(np.median(ambient_samples)))
+                        ambient_rms = max(25.0, float(np.median(ambient_samples)))
                     elif not speaking and not self._ptt_active:
-                        # Slowly track quiet room noise without letting speech raise the floor
-                        if rms < ambient_rms * 2.2:
-                            ambient_rms = max(35.0, ambient_rms * 0.94 + rms * 0.06)
+                        if rms < ambient_rms * 2.0:
+                            ambient_rms = max(25.0, ambient_rms * 0.94 + rms * 0.06)
 
                     # Drive live waveform cleanly above ambient floor
-                    norm_level = min(1.0, max(0.0, (rms - ambient_rms * 0.85) / max(650.0, ambient_rms * 3.8)))
+                    norm_level = min(1.0, max(0.0, (rms - ambient_rms * 0.8) / max(320.0, ambient_rms * 3.0)))
                     self.audio_level.emit(norm_level)
 
                     # If user is holding Push-to-Talk button, capture directly without VAD gating
@@ -602,9 +610,9 @@ class VoiceWorker(QThread):
                         self._ptt_frames.append(mono)
                         continue
 
-                    # Adaptive speech onset threshold (works for both quiet & normal voices)
-                    onset_thresh = max(ambient_rms * 1.85 + 95.0, 260.0)
-                    sustain_thresh = max(ambient_rms * 1.45 + 60.0, 190.0)
+                    # Sensitive adaptive speech onset threshold (catches normal & soft voices reliably)
+                    onset_thresh = max(ambient_rms * 1.55 + 45.0, 115.0)
+                    sustain_thresh = max(ambient_rms * 1.25 + 25.0, 85.0)
 
                     if (not speaking and rms > onset_thresh) or (speaking and rms > sustain_thresh):
                         if not speaking:

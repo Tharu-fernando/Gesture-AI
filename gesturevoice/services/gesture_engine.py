@@ -76,6 +76,10 @@ class _GestureStateMachine:
 
         self._pinch_active: bool = False
         self._last_click_ts: float = 0.0
+        self._cursor_lock_until: float = 0.0
+
+        self._mid_pinch_active: bool = False
+        self._last_dbl_click_ts: float = 0.0
 
         self._palm_hold_start: float | None = None
         self._last_palm_toggle_ts: float = 0.0
@@ -87,10 +91,15 @@ class _GestureStateMachine:
         self._smooth_x = None
         self._smooth_y = None
         self._pinch_active = False
+        self._mid_pinch_active = False
         self._palm_hold_start = None
         self._last_two_finger_y = None
 
     def smooth_pointer(self, nx: float, ny: float, smoothing_pct: int) -> tuple[float, float]:
+        # Hold cursor steady briefly after a click so finger release doesn't drag icons or miss double-click
+        if time.perf_counter() < self._cursor_lock_until and self._smooth_x is not None and self._smooth_y is not None:
+            return self._smooth_x, self._smooth_y
+
         sx, sy = _map_active_zone(nx, ny)
         # smoothing_pct: 10 (fast) -> alpha=0.65, 100 (very smooth) -> alpha=0.14
         alpha = max(0.12, min(0.75, 0.72 - (smoothing_pct / 100.0) * 0.56))
@@ -103,14 +112,31 @@ class _GestureStateMachine:
                 self._smooth_y += (sy - self._smooth_y) * alpha
         return self._smooth_x, self._smooth_y
 
-    def check_pinch(self, is_pinched: bool, is_released: bool) -> bool:
+    def check_pinch(self, is_pinched: bool, is_released: bool) -> str:
+        """Return '', 'click', or 'double_click' (when pinched twice within 0.85s)."""
         now = time.perf_counter()
-        if is_pinched and not self._pinch_active and (now - self._last_click_ts) > 0.45:
+        if is_pinched and not self._pinch_active and (now - self._last_click_ts) > 0.18:
             self._pinch_active = True
+            self._cursor_lock_until = now + 0.32
+            if (now - self._last_click_ts) <= 0.85:
+                self._last_click_ts = 0.0  # reset so 3rd pinch starts a fresh cycle
+                return "double_click"
             self._last_click_ts = now
-            return True
+            return "click"
         if is_released:
             self._pinch_active = False
+        return ""
+
+    def check_middle_pinch(self, is_pinched: bool, is_released: bool) -> bool:
+        """Dedicated single-motion Thumb + Middle pinch -> instant Double-Click."""
+        now = time.perf_counter()
+        if is_pinched and not self._mid_pinch_active and (now - self._last_dbl_click_ts) > 0.55:
+            self._mid_pinch_active = True
+            self._last_dbl_click_ts = now
+            self._cursor_lock_until = now + 0.35
+            return True
+        if is_released:
+            self._mid_pinch_active = False
         return False
 
     def check_open_palm_toggle(self, is_open_palm: bool) -> tuple[bool, float]:
@@ -257,21 +283,41 @@ class GestureEngine:
         thumb_open = _dist(pts[4], pts[5]) > hand_scale * 0.42
 
         pinch_ratio = _dist(pts[4], pts[8]) / hand_scale
+        mid_pinch_ratio = _dist(pts[4], pts[12]) / hand_scale
         pinch_thresh = 0.28 + (self._sensitivity / 100.0) * 0.18  # 0.30..0.46 (default ~0.415)
 
         is_pinched = pinch_ratio < pinch_thresh
         is_released = pinch_ratio > pinch_thresh * 1.38
-        is_open_palm = (not is_pinched) and index_up and middle_up and ring_up and pinky_up and thumb_open
-        is_two_fingers = (not is_pinched) and index_up and middle_up and not ring_up and not pinky_up
-        is_index_only = (not is_pinched) and index_up and not middle_up and not ring_up and not pinky_up
+        is_mid_pinched = (not is_pinched) and mid_pinch_ratio < (pinch_thresh * 0.92) and index_up
+        is_mid_released = mid_pinch_ratio > pinch_thresh * 1.35
 
-        # Priority 1: Thumb + Index Pinch (works with both curled & relaxed other fingers!)
-        clicked = self._state.check_pinch(is_pinched, is_released)
-        if clicked or is_pinched:
-            res.gesture_id = "g_pinch_click"
-            res.gesture_label = "Thumb + Index Pinch"
+        is_open_palm = (not is_pinched) and (not is_mid_pinched) and index_up and middle_up and ring_up and pinky_up and thumb_open
+        is_two_fingers = (not is_pinched) and (not is_mid_pinched) and index_up and middle_up and not ring_up and not pinky_up
+        is_index_only = (not is_pinched) and (not is_mid_pinched) and index_up and not middle_up and not ring_up and not pinky_up
+
+        # Priority 1: Thumb + Index Pinch (single click, or quick double-pinch -> double-click to open folders!)
+        pinch_evt = self._state.check_pinch(is_pinched, is_released)
+        if pinch_evt or is_pinched:
+            if pinch_evt == "double_click":
+                res.gesture_id = "g_double_click"
+                res.gesture_label = "Double-Click (Open)"
+                res.discrete_trigger = True
+            else:
+                res.gesture_id = "g_pinch_click"
+                res.gesture_label = "Thumb + Index Pinch"
+                res.discrete_trigger = pinch_evt == "click"
             res.confidence = conf
-            res.discrete_trigger = clicked
+            self._state._last_two_finger_y = None
+            self._state.check_open_palm_toggle(False)
+            return res
+
+        # Priority 1b: Thumb + Middle Finger Pinch -> instant 1-motion Double-Click for desktop folders
+        mid_dbl = self._state.check_middle_pinch(is_mid_pinched, is_mid_released)
+        if mid_dbl or is_mid_pinched:
+            res.gesture_id = "g_double_click"
+            res.gesture_label = "Thumb + Middle Double-Click"
+            res.confidence = conf
+            res.discrete_trigger = mid_dbl
             self._state._last_two_finger_y = None
             self._state.check_open_palm_toggle(False)
             return res
@@ -438,12 +484,12 @@ class GestureEngine:
         # Priority 2: Compact Pinch (closed/pinched hand with high solidity & compact ratio)
         is_pinched = finger_count == 0 and solidity > 0.86 and (0.72 < (bh / max(1, bw)) < 1.25)
         is_released = finger_count >= 1 or solidity < 0.78
-        clicked = self._state.check_pinch(is_pinched, is_released)
-        if clicked or is_pinched:
-            res.gesture_id = "g_pinch_click"
-            res.gesture_label = "Thumb + Index Pinch"
+        pinch_evt = self._state.check_pinch(is_pinched, is_released)
+        if pinch_evt or is_pinched:
+            res.gesture_id = "g_double_click" if pinch_evt == "double_click" else "g_pinch_click"
+            res.gesture_label = "Double-Click (Open)" if pinch_evt == "double_click" else "Thumb + Index Pinch"
             res.confidence = 0.84
-            res.discrete_trigger = clicked
+            res.discrete_trigger = bool(pinch_evt)
             self._state._last_two_finger_y = None
             return res
 

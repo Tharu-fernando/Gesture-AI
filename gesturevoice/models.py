@@ -65,7 +65,7 @@ class AppSettings:
     cursor_smoothing: int = 60             # 1-100
     mediapipe_model_path: str = ""
     voice_language: str = "English (US)"
-    voice_engine_mode: str = "Auto (Offline SAPI + Google)"
+    voice_engine_mode: str = "Auto (Google + Offline SAPI)"
     wake_word_enabled: bool = False
     wake_word: str = "Hey GestureVoice"
     voice_confidence_threshold: int = 70   # 1-100
@@ -91,11 +91,21 @@ def default_mappings() -> list[CommandMapping]:
             id="g_pinch_click",
             modality="gesture",
             trigger="Thumb + Index Pinch",
-            action="Mouse click",
-            description="Pinch thumb and index finger together to perform a primary left click.",
+            action="Mouse click (pinch twice to open folders)",
+            description="Pinch thumb and index finger once to click, or twice quickly to double-click Desktop/Explorer folders.",
             category="Cursor",
             enabled=True,
             hotkey_hint="2",
+        ),
+        CommandMapping(
+            id="g_double_click",
+            modality="gesture",
+            trigger="Thumb + Middle Pinch",
+            action="Double-click (Open folder / app)",
+            description="Pinch thumb and middle finger together to immediately double-click and open Desktop or Explorer folders.",
+            category="Cursor",
+            enabled=True,
+            hotkey_hint="",
         ),
         CommandMapping(
             id="g_two_fingers_up",

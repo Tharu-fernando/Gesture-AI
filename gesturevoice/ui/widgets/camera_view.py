@@ -411,13 +411,14 @@ class _VideoCanvas(QWidget):
             painter.drawLine(QPointF(px, py - 26), QPointF(px, py - 10))
             painter.drawLine(QPointF(px, py + 10), QPointF(px, py + 26))
 
-        elif gid == "g_pinch_click":
+        elif gid in ("g_pinch_click", "g_double_click"):
             # Expanding click ripple rings
-            for i in range(3):
-                phase = (elapsed * 1.4 + i * 0.33) % 1.0
-                r = 12 + phase * 64
-                a = int((1.0 - phase) * 220 * fade)
-                painter.setPen(QPen(QColor(34, 211, 238, a), 2.4))
+            ring_col = QColor(52, 211, 153) if gid == "g_double_click" else QColor(34, 211, 238)
+            for i in range(4 if gid == "g_double_click" else 3):
+                phase = (elapsed * 1.6 + i * 0.28) % 1.0
+                r = 12 + phase * 66
+                a = int((1.0 - phase) * 230 * fade)
+                painter.setPen(QPen(QColor(ring_col.red(), ring_col.green(), ring_col.blue(), a), 2.5))
                 painter.setBrush(Qt.BrushStyle.NoBrush)
                 painter.drawEllipse(QPointF(cx, cy), r, r)
             painter.setBrush(QColor(52, 211, 153, int(230 * fade)))

@@ -128,9 +128,9 @@ class SettingsView(QWidget):
         self.voice_engine_combo = QComboBox()
         self.voice_engine_combo.addItems(
             [
-                "Auto (Offline SAPI + Google)",
-                "Windows SAPI (Offline Only)",
+                "Auto (Google + Offline SAPI)",
                 "Google Speech (Online Only)",
+                "Windows SAPI (Offline Only)",
             ]
         )
         self.voice_engine_combo.setCurrentText(s.voice_engine_mode)

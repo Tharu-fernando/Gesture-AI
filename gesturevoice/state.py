@@ -235,10 +235,10 @@ class AppController(QObject):
             self._gesture_busy = False
             return
 
-        # 2. Thumb + Index Pinch (debounced rising edge performs click)
-        if gid == "g_pinch_click":
+        # 2. Thumb + Index Pinch (single click) or Double-Click (double-pinch / Thumb+Middle pinch)
+        if gid in ("g_pinch_click", "g_double_click"):
             if result.discrete_trigger:
-                self.trigger_gesture("g_pinch_click", result.confidence, from_live_camera=True)
+                self.trigger_gesture(gid, result.confidence, from_live_camera=True)
             return
 
         # 3. Two Fingers Scroll
@@ -369,6 +369,8 @@ class AppController(QObject):
         if self._os_control_enabled:
             if gesture_id == "g_pinch_click":
                 action_result = self.executor.click_mouse()
+            elif gesture_id == "g_double_click":
+                action_result = self.executor.double_click_mouse()
             elif gesture_id == "g_two_fingers_up":
                 action_result = self.executor.scroll(4)
             elif gesture_id == "g_index_move":
@@ -425,6 +427,21 @@ class AppController(QObject):
             if phrase in lower or lower in phrase:
                 matched_mapping = m
                 break
+
+        # Smart natural-speech keyword fallback (e.g. "open google chrome", "capture screen", "music")
+        if matched_mapping is None:
+            keyword_map = [
+                ("v_open_chrome", ("chrome", "browser")),
+                ("v_screenshot", ("screenshot", "screen shot", "capture screen")),
+                ("v_play_music", ("music", "spotify", "play song")),
+                ("v_stop", ("stop", "cancel", "halt")),
+            ]
+            for mid, keywords in keyword_map:
+                if any(kw in lower for kw in keywords):
+                    cand = self.find_mapping(mid)
+                    if cand and cand.enabled:
+                        matched_mapping = cand
+                        break
 
         self._last_voice = f'"{cleaned}"'
         self._command_count += 1
