@@ -76,10 +76,12 @@ class AppSettings:
     draw_mode: str = "Auto (when Paint is active)"   # | "Always on" | "Off"
     web_search_engine: str = "Google"
     web_browser: str = "Google Chrome"    # falls back to the system default if Chrome isn't installed
-    ai_assistant: str = "ChatGPT"
-    ai_answer_mode: str = "Open chat + speak answer"   # | "Speak answer only" | "Open chat only"
-    ai_city: str = ""                      # optional, improves weather / local answers
-    speech_rate: int = 0                   # -10 (slow) .. 10 (fast) Windows voice speed
+    ai_provider: str = "Auto (DeepSeek / Anthropic)"   # | "DeepSeek (deepseek-chat)" | "Anthropic (Claude)"
+    ai_assistant: str = "DeepSeek"
+    ai_answer_mode: str = "Speak answer only"          # | "Open chat + speak answer" | "Open chat only"
+    ai_city: str = ""                                  # optional, improves weather / local answers
+    speech_rate: int = 0                               # -10 (slow) .. 10 (fast) Windows voice speed
+    speak_confirmations: bool = True                   # speak back what the assistant did after voice commands
 
 
 def default_mappings() -> list[CommandMapping]:
@@ -259,15 +261,44 @@ def default_mappings() -> list[CommandMapping]:
             enabled=True,
         ),
         CommandMapping(
-            id="v_catch_all",
+            id="v_youtube_smart",
             modality="voice",
-            trigger="Say anything else",
-            action="Searches Google in Chrome (+ spoken answer)",
-            description='Any phrase that is not a command, e.g. "Today\'s weather", "Cricket score", '
-            '"Who won the World Cup", opens a live Google search. Questions are also answered aloud '
-            "when an Anthropic API key is set. Turn this off if background talk opens tabs.",
+            trigger='Say "Search videos on YouTube about …"',
+            action="Opens YouTube channel, plays video, or searches YouTube",
+            description='Smart YouTube assistant: e.g. "Search videos on YouTube about BroCode" opens the Bro Code '
+            'YouTube channel directly; "Play lo-fi music on YouTube" opens the top video directly.',
             category="Web",
             enabled=True,
+        ),
+        CommandMapping(
+            id="v_system_smart",
+            modality="voice",
+            trigger='Say "Volume up" / "Open Downloads" / "Type …"',
+            action="Controls volume, windows, folders & voice typing",
+            description='Volume up/down, Mute, Next/Previous song, Minimize/Maximize/Close/Switch window, '
+            'Show desktop, Open Downloads/Documents/Desktop folder, Type <text>.',
+            category="System",
+            enabled=True,
+        ),
+        CommandMapping(
+            id="v_smart_qa",
+            modality="voice",
+            trigger='Ask any question (e.g. "What time is it", "Who is …")',
+            action="Understands & answers aloud (no random web search)",
+            description="Answers time, date, math, live weather, and general knowledge aloud using Claude AI "
+            "(if API key is set) or free Wikipedia/DuckDuckGo/weather lookup.",
+            category="AI",
+            enabled=True,
+        ),
+        CommandMapping(
+            id="v_catch_all",
+            modality="voice",
+            trigger="Say anything else (Catch-all web search)",
+            action="Fallback Google search for unrecognized speech",
+            description="Disabled by default so unrecognized speech does not open random browser tabs. "
+            "Enable only if you want any unrecognized phrase sent to Google Search.",
+            category="Web",
+            enabled=False,
         ),
         CommandMapping(
             id="v_open_paint",
@@ -293,5 +324,14 @@ def default_mappings() -> list[CommandMapping]:
 
 # Voice mappings handled by the natural-language intent parser rather than a literal phrase
 INTENT_VOICE_MAPPINGS = {
-    "v_web_search", "v_open_website", "v_browser_nav", "v_edit_cmds", "v_ask_ai", "v_open_app", "v_catch_all",
+    "v_web_search",
+    "v_open_website",
+    "v_browser_nav",
+    "v_edit_cmds",
+    "v_ask_ai",
+    "v_open_app",
+    "v_youtube_smart",
+    "v_system_smart",
+    "v_smart_qa",
+    "v_catch_all",
 }

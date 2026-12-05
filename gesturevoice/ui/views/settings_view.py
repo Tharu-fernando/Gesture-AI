@@ -210,16 +210,48 @@ class SettingsView(QWidget):
         self.browser_combo.setCurrentText(s.web_browser)
         self.browser_combo.currentTextChanged.connect(lambda v: controller.update_settings(web_browser=v))
 
+        self.ai_provider_combo = QComboBox()
+        self.ai_provider_combo.addItems(
+            [
+                "Auto (DeepSeek / Anthropic)",
+                "DeepSeek (deepseek-chat)",
+                "Anthropic (Claude)",
+            ]
+        )
+        self.ai_provider_combo.setCurrentText(s.ai_provider)
+        self.ai_provider_combo.currentTextChanged.connect(lambda v: controller.update_settings(ai_provider=v))
+
         self.ai_combo = QComboBox()
         self.ai_combo.addItems([name for name, _ in AI_ASSISTANTS.values()])
         self.ai_combo.setCurrentText(s.ai_assistant)
         self.ai_combo.currentTextChanged.connect(lambda v: controller.update_settings(ai_assistant=v))
 
         self.ai_mode_combo = QComboBox()
-        self.ai_mode_combo.addItems(["Open chat + speak answer", "Speak answer only", "Open chat only"])
+        self.ai_mode_combo.addItems(["Speak answer only", "Open chat + speak answer", "Open chat only"])
         self.ai_mode_combo.setCurrentText(s.ai_answer_mode)
         self.ai_mode_combo.currentTextChanged.connect(lambda v: controller.update_settings(ai_answer_mode=v))
 
+        # DeepSeek API Key row
+        ds_wrap = QWidget()
+        ds_row = QHBoxLayout(ds_wrap)
+        ds_row.setContentsMargins(0, 0, 0, 0)
+        ds_row.setSpacing(8)
+        self.deepseek_key_input = QLineEdit()
+        self.deepseek_key_input.setEchoMode(QLineEdit.EchoMode.Password)
+        self.deepseek_key_input.setPlaceholderText(
+            "Saved ✓ (enter a new key to replace)"
+            if controller.deepseek_key_saved
+            else "sk-... (from platform.deepseek.com)"
+        )
+        save_ds_btn = QPushButton("Save Key")
+        save_ds_btn.clicked.connect(self._save_deepseek_key)
+        clear_ds_btn = QPushButton("Remove")
+        clear_ds_btn.clicked.connect(self._clear_deepseek_key)
+        ds_row.addWidget(self.deepseek_key_input, 1)
+        ds_row.addWidget(save_ds_btn)
+        ds_row.addWidget(clear_ds_btn)
+
+        # Anthropic API Key row
         key_wrap = QWidget()
         key_row = QHBoxLayout(key_wrap)
         key_row.setContentsMargins(0, 0, 0, 0)
@@ -244,18 +276,25 @@ class SettingsView(QWidget):
         self.speech_rate_slider, rate_row = self._make_slider(s.speech_rate, "", minimum=-5, maximum=5)
         self.speech_rate_slider.valueChanged.connect(lambda v: controller.update_settings(speech_rate=v))
 
+        self.confirm_chk = QCheckBox("Speak aloud what I did after voice commands (e.g. \"Opening the Bro Code YouTube channel\")")
+        self.confirm_chk.setChecked(s.speak_confirmations)
+        self.confirm_chk.toggled.connect(lambda v: controller.update_settings(speak_confirmations=v))
+
         catch_map = controller.find_mapping("v_catch_all")
-        self.catch_all_chk = QCheckBox("Search the web for anything that isn't a command (e.g. \"today's weather\")")
+        self.catch_all_chk = QCheckBox("Fallback web search for unrecognized speech (off by default — uses Smart Q&A instead)")
         self.catch_all_chk.setChecked(bool(catch_map and catch_map.enabled))
         self.catch_all_chk.setToolTip(
-            "Turn off (or use the Wake Word Guard) if background conversation opens unwanted browser tabs."
+            "Off by default so the assistant answers questions intelligently instead of opening random Google tabs."
         )
         self.catch_all_chk.toggled.connect(lambda v: controller.set_mapping_enabled("v_catch_all", v))
 
-        web_form.addRow("Any Other Phrase:", self.catch_all_chk)
+        web_form.addRow("Action Feedback:", self.confirm_chk)
+        web_form.addRow("Unrecognized Speech:", self.catch_all_chk)
+        web_form.addRow("AI Brain Provider:", self.ai_provider_combo)
+        web_form.addRow("DeepSeek API Key:", ds_wrap)
+        web_form.addRow("Anthropic API Key:", key_wrap)
         web_form.addRow("Default Search Engine:", self.search_engine_combo)
         web_form.addRow("AI Questions:", self.ai_mode_combo)
-        web_form.addRow("Anthropic API Key:", key_wrap)
         web_form.addRow("Your City:", self.city_input)
         web_form.addRow("Voice Speed:", rate_row)
         web_form.addRow('"Ask AI" Assistant:', self.ai_combo)
@@ -317,6 +356,19 @@ class SettingsView(QWidget):
         layout.addWidget(hud_card)
 
         layout.addStretch()
+
+    def _save_deepseek_key(self) -> None:
+        key = self.deepseek_key_input.text().strip()
+        if not key:
+            return
+        self.controller.set_deepseek_key(key)
+        self.deepseek_key_input.clear()
+        self.deepseek_key_input.setPlaceholderText("Saved ✓ (enter a new key to replace)")
+
+    def _clear_deepseek_key(self) -> None:
+        self.controller.set_deepseek_key("")
+        self.deepseek_key_input.clear()
+        self.deepseek_key_input.setPlaceholderText("sk-... (from platform.deepseek.com)")
 
     def _save_ai_key(self) -> None:
         key = self.ai_key_input.text().strip()

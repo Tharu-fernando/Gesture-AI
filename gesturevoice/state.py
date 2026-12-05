@@ -15,11 +15,28 @@ from gesturevoice.models import (
     CommandMapping,
     default_mappings,
 )
-from gesturevoice.services.ai_answer import AIAnswerError, ask_claude, has_credentials, load_saved_key, save_key
+from gesturevoice.services.ai_answer import (
+    AIAnswerError,
+    active_ai_provider,
+    ask_ai,
+    load_saved_deepseek_key,
+    load_saved_key,
+    save_deepseek_key,
+    save_key,
+)
 from gesturevoice.services.gesture_engine import HandTrackingResult
+from gesturevoice.services.smart_assistant import (
+    AssistantPlan,
+    YouTubeResolution,
+    answer_question_free,
+    plan_with_ai,
+    resolve_youtube_target,
+)
 from gesturevoice.services.speech_output import SpeechOutput
 from gesturevoice.services.system_executor import SystemExecutor
 from gesturevoice.services.voice_intents import (
+    SITE_SEARCH,
+    WEBSITES,
     VoiceIntent,
     catch_all_search,
     grammar_phrases,
@@ -35,6 +52,13 @@ _INTENT_TO_MAPPING = {
     "browser": "v_browser_nav",
     "edit": "v_edit_cmds",
     "ai_ask": "v_ask_ai",
+    "youtube_smart": "v_youtube_smart",
+    "youtube_channel": "v_youtube_smart",
+    "youtube_play": "v_youtube_smart",
+    "open_folder": "v_system_smart",
+    "system": "v_system_smart",
+    "type_text": "v_system_smart",
+    "question": "v_smart_qa",
 }
 
 
@@ -57,7 +81,9 @@ class AppController(QObject):
     voice_command_detected = Signal(str, str, float)   # (transcript, action, confidence)
     system_stopped = Signal()
     screenshot_flash = Signal()
-    ai_answer_ready = Signal(int, str, str, bool)      # (request_id, question, answer, ok) from worker thread
+    ai_answer_ready = Signal(int, str, str, bool)              # (request_id, question, answer, ok)
+    youtube_resolved = Signal(int, str, object, float, str)    # (request_id, spoken, YouTubeResolution, conf, backend)
+    smart_plan_ready = Signal(int, str, object, float, str)    # (request_id, spoken, AssistantPlan, conf, backend)
 
     # Data & configuration signals
     activity_logged = Signal(object)                   # ActivityEvent
@@ -73,8 +99,11 @@ class AppController(QObject):
         self.executor = SystemExecutor()
         self.speech = SpeechOutput(rate=self.settings.speech_rate)
         self._ai_key: str = load_saved_key()
+        self._deepseek_key: str = load_saved_deepseek_key()
         self._ai_request_id: int = 0
         self.ai_answer_ready.connect(self._on_ai_answer)
+        self.youtube_resolved.connect(self._on_youtube_resolved)
+        self.smart_plan_ready.connect(self._on_smart_plan_ready)
 
         self._camera_enabled: bool = True
         self._camera_live: bool = False
@@ -578,6 +607,7 @@ class AppController(QObject):
             opened = self.executor.open_app(app_name, exact_only=True)
             if opened:
                 self._command_count += 1
+                self._speak_feedback(opened)
                 self._log_catch_all(cleaned, opened, confidence, source_backend)
                 return
 
@@ -665,6 +695,15 @@ class AppController(QObject):
         else:
             action_result = f"[Preview] {matched_mapping.action}"
 
+        # Tell the user aloud what action was performed
+        spoken_confirm = {
+            "v_open_chrome": "Opening Google Chrome.",
+            "v_screenshot": "Screenshot captured and saved.",
+            "v_play_music": "Opening music player.",
+            "v_open_paint": "Opening Microsoft Paint.",
+        }.get(matched_mapping.id, action_result.replace("[Preview] ", ""))
+        self._speak_feedback(spoken_confirm)
+
         tag = f" ({source_backend})" if source_backend else ""
         self.voice_command_detected.emit(cleaned, action_result, confidence)
         self.log_event(
@@ -677,11 +716,33 @@ class AppController(QObject):
             )
         )
 
+    def _speak_feedback(self, text: str) -> None:
+        """Speak a short confirmation aloud when action confirmations are enabled."""
+        if not self.settings.speak_confirmations or not text.strip():
+            return
+        self.speech.set_rate(self.settings.speech_rate)
+        self.speech.speak(text)
+
     def _run_voice_intent(
         self, spoken: str, intent: VoiceIntent, confidence: float, source_backend: str
     ) -> None:
         self._last_voice = f'"{spoken}"'
         self._command_count += 1
+
+        # 1. Smart YouTube channel / video / search resolution (async so UI never stalls)
+        if intent.kind in ("youtube_smart", "youtube_channel", "youtube_play"):
+            yt_mode = {
+                "youtube_smart": "smart",
+                "youtube_channel": "channel",
+                "youtube_play": "play",
+            }[intent.kind]
+            self._resolve_youtube_async(spoken, intent.query, yt_mode, confidence, source_backend)
+            return
+
+        # 2. Direct knowledge / utility question -> answer aloud (NO random Google search!)
+        if intent.kind == "question":
+            self._answer_question_async(spoken, intent.query, confidence, source_backend)
+            return
 
         mode = self.settings.ai_answer_mode.lower()
         speak_answer = intent.kind == "ai_ask" and "speak" in mode
@@ -689,25 +750,41 @@ class AppController(QObject):
         if speak_answer:
             self._ask_ai_async(intent.query)
 
+        spoken_confirm = ""
         if not open_chat:
-            msg = f'Asking Claude: "{intent.query}" (answer will be spoken)'
+            msg = f'Thinking: "{intent.query}" (answer will be spoken)'
         elif self._os_control_enabled:
             try:
                 if intent.kind in ("search", "open_site", "ai_ask"):
-                    # ChatGPT / Claude may only pre-fill the question: auto-press Enter once loaded
                     submit_title = intent.engine if intent.kind == "ai_ask" and intent.engine in ("ChatGPT", "Claude") else ""
                     opened = self.executor.open_url(intent.url, self.settings.web_browser, submit_title)
                     msg = f"{intent.label} ({opened.lower()})"
+                    spoken_confirm = intent.label if intent.kind != "ai_ask" else ""
                 elif intent.kind == "browser":
                     msg = self.executor.browser_action(intent.action)
+                    spoken_confirm = msg.replace("Browser: ", "")
+                elif intent.kind == "open_folder":
+                    msg = self.executor.open_folder(intent.action)
+                    spoken_confirm = msg
+                elif intent.kind == "system":
+                    msg = self.executor.system_action(intent.action)
+                    spoken_confirm = msg
+                elif intent.kind == "type_text":
+                    msg = self.executor.type_text(intent.query)
+                    spoken_confirm = "Typed your text."
                 else:
                     msg = self.executor.edit_action(intent.action)
+                    spoken_confirm = intent.label
             except Exception as exc:
                 msg = f"Execution error: {exc}"
         else:
             msg = f"[Preview] {intent.label}"
+            spoken_confirm = intent.label
+
         if speak_answer and open_chat:
-            msg += " — spoken answer coming from Claude"
+            msg += " — spoken answer coming"
+        elif spoken_confirm:
+            self._speak_feedback(spoken_confirm)
 
         tag = f" ({source_backend})" if source_backend else ""
         self.voice_command_detected.emit(spoken, msg, confidence)
@@ -721,13 +798,94 @@ class AppController(QObject):
             )
         )
 
-    # --- Catch-all: any phrase without a mapping ---
+    # --- Async Smart YouTube Resolution ---
+
+    def _resolve_youtube_async(
+        self, spoken: str, query: str, mode: str, confidence: float, source_backend: str
+    ) -> None:
+        self._ai_request_id += 1
+        req_id = self._ai_request_id
+        self.voice_command_detected.emit(spoken, f'Finding "{query}" on YouTube...', confidence)
+
+        def _work() -> None:
+            res = resolve_youtube_target(query, mode=mode)  # type: ignore[arg-type]
+            self.youtube_resolved.emit(req_id, spoken, res, confidence, source_backend)
+
+        threading.Thread(target=_work, name="YouTubeResolver", daemon=True).start()
+
+    def _on_youtube_resolved(
+        self, request_id: int, spoken: str, res: YouTubeResolution, confidence: float, source_backend: str
+    ) -> None:
+        if request_id != self._ai_request_id:
+            return
+        if self._os_control_enabled:
+            try:
+                opened = self.executor.open_url(res.url, self.settings.web_browser)
+                msg = f"{res.log_label} ({opened.lower()})"
+            except Exception as exc:
+                msg = f"YouTube error: {exc}"
+        else:
+            msg = f"[Preview] {res.log_label}"
+
+        self._speak_feedback(res.spoken_reply)
+        self._log_catch_all(spoken, msg, confidence, source_backend)
+
+    # --- Async Intelligent Question Answering (DeepSeek/Claude if key set, else Free Knowledge Engine) ---
+
+    def _answer_question_async(self, spoken: str, question: str, confidence: float, source_backend: str) -> None:
+        self._ai_request_id += 1
+        req_id = self._ai_request_id
+        provider = self.settings.ai_provider
+        an_key, ds_key, city = self._ai_key, self._deepseek_key, self.settings.ai_city
+        self.voice_command_detected.emit(spoken, f'Understanding "{question}"...', confidence)
+
+        def _work() -> None:
+            chosen = active_ai_provider(provider, anthropic_key=an_key, deepseek_key=ds_key)
+            if chosen:
+                try:
+                    ans, _label = ask_ai(
+                        question,
+                        provider=provider,
+                        anthropic_key=an_key,
+                        deepseek_key=ds_key,
+                        city=city,
+                    )
+                    self.ai_answer_ready.emit(req_id, question, ans, True)
+                    return
+                except AIAnswerError as exc:
+                    # Fall back to free local knowledge before surfacing error
+                    free_ans = answer_question_free(question, city=city)
+                    if free_ans:
+                        self.ai_answer_ready.emit(req_id, question, free_ans, True)
+                        return
+                    self.ai_answer_ready.emit(req_id, question, str(exc), False)
+                    return
+                except Exception:
+                    pass
+
+            # Zero-key free knowledge engine (Time / Date / Math / Live Weather / Wikipedia / DDG)
+            free_ans = answer_question_free(question, city=city)
+            if free_ans:
+                self.ai_answer_ready.emit(req_id, question, free_ans, True)
+                return
+
+            self.ai_answer_ready.emit(
+                req_id,
+                question,
+                "I couldn't find a direct answer for that. Add your DeepSeek or Anthropic API key in Settings for full AI answers.",
+                False,
+            )
+
+        threading.Thread(target=_work, name="SmartQA", daemon=True).start()
+
+    # --- Intelligent Handling for Free-Form Phrases without a Fixed Mapping ---
 
     def _handle_unmapped(self, spoken: str, confidence: float, source_backend: str) -> bool:
-        """'Open <app>' launches any installed app; anything else becomes a live web search."""
+        """Understand free-form commands via App launch, Claude Planner, or Free Q&A — NO blind web spam."""
         if is_filler(spoken):
             return False
 
+        # 1. Try launching an installed desktop app ("open spotify", "launch calculator")
         app_name = parse_open_app(spoken)
         app_map = self.find_mapping("v_open_app")
         if app_name and app_map is not None and app_map.enabled:
@@ -736,42 +894,131 @@ class AppController(QObject):
             else:
                 msg = self.executor.open_app(app_name) or ""
             if msg:
+                self._speak_feedback(msg.replace("[Preview] ", ""))
                 self._log_catch_all(spoken, msg, confidence, source_backend)
                 return True
-            # No such app installed -> fall through and search the web for it
 
-        search_map = self.find_mapping("v_catch_all")
-        if search_map is None or not search_map.enabled:
-            return False
-
-        # Debounce: the same phrase twice within 4s (repeat recognitions) opens only one tab
+        # 2. Debounce identical unrecognized phrases within 3.5s
         key = spoken.strip().lower()
         now = time.perf_counter()
-        if key == getattr(self, "_last_catch_all", ("", 0.0))[0] and now - self._last_catch_all[1] < 4.0:
+        if key == getattr(self, "_last_catch_all", ("", 0.0))[0] and now - self._last_catch_all[1] < 3.5:
             return True
         self._last_catch_all = (key, now)
 
-        intent = catch_all_search(spoken, self.settings.web_search_engine, self.settings.ai_city)
+        # 3. If a DeepSeek or Anthropic API key is configured -> use AI Action Planner!
+        if active_ai_provider(self.settings.ai_provider, self._ai_key, self._deepseek_key):
+            self._plan_with_ai_async(spoken, confidence, source_backend)
+            return True
+
+        # 4. Without an API key: if it looks like a question/topic, answer aloud instead of opening Google!
+        qa_map = self.find_mapping("v_smart_qa")
+        if qa_map and qa_map.enabled and looks_like_question(spoken):
+            self._answer_question_async(spoken, spoken, confidence, source_backend)
+            return True
+
+        # 5. Only fall back to catch-all Google web search if user explicitly enabled v_catch_all
+        search_map = self.find_mapping("v_catch_all")
+        if search_map is not None and search_map.enabled:
+            intent = catch_all_search(spoken, self.settings.web_search_engine, self.settings.ai_city)
+            if self._os_control_enabled:
+                try:
+                    opened = self.executor.open_url(intent.url, self.settings.web_browser)
+                    msg = f"{intent.label} ({opened.lower()})"
+                except Exception as exc:
+                    msg = f"Execution error: {exc}"
+            else:
+                msg = f"[Preview] {intent.label}"
+            self._speak_feedback(intent.label)
+            self._log_catch_all(spoken, msg, confidence, source_backend)
+            return True
+
+        # 6. Otherwise give helpful spoken feedback instead of spamming random browser tabs
+        msg = f'Not a recognized command: "{spoken}". Try saying "Search videos on YouTube about BroCode", "Open Chrome", or ask a question.'
+        self._speak_feedback("I didn't understand that command. Please try rephrasing it.")
+        self._log_catch_all(spoken, msg, confidence, source_backend)
+        return True
+
+    def _plan_with_ai_async(self, spoken: str, confidence: float, source_backend: str) -> None:
+        self._ai_request_id += 1
+        req_id = self._ai_request_id
+        provider = self.settings.ai_provider
+        an_key, ds_key, city = self._ai_key, self._deepseek_key, self.settings.ai_city
+        self.voice_command_detected.emit(spoken, f'AI thinking: "{spoken}"...', confidence)
+
+        def _work() -> None:
+            plan = plan_with_ai(
+                spoken,
+                provider=provider,
+                anthropic_key=an_key,
+                deepseek_key=ds_key,
+                city=city,
+            )
+            if plan is None:
+                ans = answer_question_free(spoken, city=city)
+                if ans:
+                    plan = AssistantPlan(action_type="answer", spoken_reply=ans)
+                else:
+                    plan = AssistantPlan(
+                        action_type="unclear",
+                        spoken_reply="Sorry, I couldn't figure out what action you wanted for that.",
+                    )
+            self.smart_plan_ready.emit(req_id, spoken, plan, confidence, source_backend)
+
+        threading.Thread(target=_work, name="AIPlanner", daemon=True).start()
+
+    def _on_smart_plan_ready(
+        self, request_id: int, spoken: str, plan: AssistantPlan, confidence: float, source_backend: str
+    ) -> None:
+        if request_id != self._ai_request_id:
+            return
+        atype = plan.action_type
+        if atype in ("youtube_channel", "youtube_play", "youtube_search"):
+            yt_mode = {"youtube_channel": "channel", "youtube_play": "play", "youtube_search": "search"}[atype]
+            self._resolve_youtube_async(spoken, plan.query or plan.target or spoken, yt_mode, confidence, source_backend)
+            return
+
+        if atype == "answer":
+            self._on_ai_answer(request_id, spoken, plan.spoken_reply or "I found no answer.", True)
+            return
+
+        if atype == "stop":
+            self.stop_all_operations()
+            return
+
+        msg = plan.spoken_reply or f"Executed {atype}"
         if self._os_control_enabled:
             try:
-                opened = self.executor.open_url(intent.url, self.settings.web_browser)
-                msg = f"{intent.label} ({opened.lower()})"
+                if atype == "open_app" and plan.target:
+                    msg = self.executor.open_app(plan.target) or f"Could not find app {plan.target}"
+                elif atype == "open_folder" and plan.target:
+                    msg = self.executor.open_folder(plan.target)
+                elif atype == "open_site" and plan.target:
+                    site = WEBSITES.get(plan.target.lower())
+                    url = site[1] if site else (plan.target if plan.target.startswith("http") else f"https://{plan.target}")
+                    opened = self.executor.open_url(url, self.settings.web_browser)
+                    msg = f"Opened {plan.target} ({opened.lower()})"
+                elif atype == "site_search" and plan.query:
+                    entry = SITE_SEARCH.get(plan.target.lower(), SITE_SEARCH["google"])
+                    from urllib.parse import quote_plus
+
+                    url = entry[1].format(q=quote_plus(plan.query))
+                    opened = self.executor.open_url(url, self.settings.web_browser)
+                    msg = f'Searched {entry[0]} for "{plan.query}" ({opened.lower()})'
+                elif atype == "system" and plan.target:
+                    msg = self.executor.system_action(plan.target)
+                elif atype == "browser" and plan.target:
+                    msg = self.executor.browser_action(plan.target)
+                elif atype == "edit" and plan.target:
+                    msg = self.executor.edit_action(plan.target)
+                elif atype == "type_text" and plan.query:
+                    msg = self.executor.type_text(plan.query)
             except Exception as exc:
                 msg = f"Execution error: {exc}"
         else:
-            msg = f"[Preview] {intent.label}"
+            msg = f"[Preview] {msg}"
 
-        # Questions also get a spoken answer when an API key is available (silently skipped otherwise)
-        if (
-            looks_like_question(spoken)
-            and "speak" in self.settings.ai_answer_mode.lower()
-            and has_credentials(self._ai_key)
-        ):
-            self._ask_ai_async(spoken)
-            msg += " — spoken answer coming from Claude"
-
+        self._speak_feedback(plan.spoken_reply or msg.replace("[Preview] ", ""))
         self._log_catch_all(spoken, msg, confidence, source_backend)
-        return True
 
     def _log_catch_all(self, spoken: str, msg: str, confidence: float, source_backend: str) -> None:
         self._last_voice = f'"{spoken}"'
@@ -787,11 +1034,15 @@ class AppController(QObject):
             )
         )
 
-    # --- Spoken AI answers ---
+    # --- Spoken AI answers & API Keys ---
 
     @property
     def ai_key_saved(self) -> bool:
         return bool(self._ai_key)
+
+    @property
+    def deepseek_key_saved(self) -> bool:
+        return bool(self._deepseek_key)
 
     def set_ai_key(self, key: str) -> None:
         self._ai_key = key.strip()
@@ -806,19 +1057,40 @@ class AppController(QObject):
             )
         )
 
+    def set_deepseek_key(self, key: str) -> None:
+        self._deepseek_key = key.strip()
+        save_deepseek_key(self._deepseek_key)
+        self.log_event(
+            ActivityEvent.create(
+                modality="system",
+                trigger="DeepSeek AI",
+                action="DeepSeek API key saved" if self._deepseek_key else "DeepSeek API key removed",
+                confidence=1.0,
+                status="info",
+            )
+        )
+
     def _ask_ai_async(self, question: str) -> None:
         self._ai_request_id += 1
         request_id = self._ai_request_id
-        key, city = self._ai_key, self.settings.ai_city
+        provider = self.settings.ai_provider
+        an_key, ds_key, city = self._ai_key, self._deepseek_key, self.settings.ai_city
 
         def _work() -> None:
             try:
-                answer, ok = ask_claude(question, api_key=key, city=city), True
+                answer, _label = ask_ai(
+                    question,
+                    provider=provider,
+                    anthropic_key=an_key,
+                    deepseek_key=ds_key,
+                    city=city,
+                )
+                ok = True
             except AIAnswerError as exc:
                 answer, ok = str(exc), False
             except Exception:
                 answer, ok = "Sorry, something went wrong while getting the answer.", False
-            self.ai_answer_ready.emit(request_id, question, answer, ok)  # queued to the GUI thread
+            self.ai_answer_ready.emit(request_id, question, answer, ok)
 
         threading.Thread(target=_work, name="AIAnswer", daemon=True).start()
 
@@ -832,7 +1104,7 @@ class AppController(QObject):
         self.log_event(
             ActivityEvent.create(
                 modality="voice",
-                trigger=f'Claude answer to "{question}"',
+                trigger=f'Assistant answer to "{question}"',
                 action=answer,
                 confidence=0.99 if ok else 0.5,
                 status="executed" if ok else "info",

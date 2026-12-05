@@ -26,6 +26,8 @@ pyautogui.FAILSAFE = True
 _VK_VOLUME_MUTE = 0xAD
 _VK_VOLUME_DOWN = 0xAE
 _VK_VOLUME_UP = 0xAF
+_VK_MEDIA_NEXT_TRACK = 0xB0
+_VK_MEDIA_PREV_TRACK = 0xB1
 _VK_MEDIA_STOP = 0xB2
 _VK_MEDIA_PLAY_PAUSE = 0xB3
 _KEYEVENTF_KEYUP = 0x0002
@@ -519,6 +521,87 @@ class SystemExecutor:
         keys, msg = entry
         pyautogui.hotkey(*keys, _pause=False)
         return msg
+
+    def open_folder(self, folder_key: str) -> str:
+        """Open a standard user folder (Desktop, Downloads, Documents, Pictures, Music, Videos, Screenshots)."""
+        home = Path.home()
+        folder_map = {
+            "desktop": home / "Desktop",
+            "downloads": home / "Downloads",
+            "documents": home / "Documents",
+            "pictures": home / "Pictures",
+            "music": home / "Music",
+            "videos": home / "Videos",
+            "screenshots": self._screenshot_dir if self._screenshot_dir.exists() else home / "Pictures" / "Screenshots",
+        }
+        target = folder_map.get(folder_key.strip().lower(), home)
+        target.mkdir(parents=True, exist_ok=True)
+        if self._is_windows:
+            os.startfile(str(target))
+        else:
+            subprocess.Popen(["xdg-open", str(target)])
+        return f"Opened {target.name} folder"
+
+    def system_action(self, action: str) -> str:
+        """Execute OS-level volume, media, and window management controls."""
+        act = action.strip().lower()
+        if act == "screenshot":
+            return self.take_screenshot()
+        if act == "volume_up":
+            for _ in range(3):
+                self._tap_vk(_VK_VOLUME_UP)
+            return "Turned volume up"
+        if act == "volume_down":
+            for _ in range(3):
+                self._tap_vk(_VK_VOLUME_DOWN)
+            return "Turned volume down"
+        if act == "mute":
+            self._tap_vk(_VK_VOLUME_MUTE)
+            return "Toggled system mute"
+        if act == "play_music":
+            return self.play_music()
+        if act == "pause_media":
+            self._tap_vk(_VK_MEDIA_PLAY_PAUSE)
+            return "Toggled media play/pause"
+        if act == "next_track":
+            self._tap_vk(_VK_MEDIA_NEXT_TRACK)
+            return "Skipped to next track"
+        if act == "prev_track":
+            self._tap_vk(_VK_MEDIA_PREV_TRACK)
+            return "Went to previous track"
+        if act == "minimize_window":
+            pyautogui.hotkey("win", "down", _pause=False)
+            return "Minimized the active window"
+        if act == "maximize_window":
+            pyautogui.hotkey("win", "up", _pause=False)
+            return "Maximized the active window"
+        if act == "close_window":
+            pyautogui.hotkey("alt", "f4", _pause=False)
+            return "Closed the active window"
+        if act == "switch_window":
+            pyautogui.hotkey("alt", "tab", _pause=False)
+            return "Switched to next window"
+        if act == "show_desktop":
+            pyautogui.hotkey("win", "d", _pause=False)
+            return "Showing desktop"
+        if act == "lock_screen" and self._is_windows:
+            ctypes.windll.user32.LockWorkStation()
+            return "Locked the screen"
+        return f"Executed system action: {action}"
+
+    def type_text(self, text: str) -> str:
+        """Type dictated text into the currently focused application."""
+        clean = text.strip()
+        if not clean:
+            return "Nothing to type"
+        try:
+            import pyperclip
+
+            pyperclip.copy(clean)
+            pyautogui.hotkey("ctrl", "v", _pause=False)
+        except Exception:
+            pyautogui.write(clean, interval=0.015)
+        return f'Typed "{clean}"'
 
     # ------------------------------------------------------------------
     # Voice Command OS Actions
