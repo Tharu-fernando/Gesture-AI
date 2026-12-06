@@ -90,6 +90,8 @@ class MainWindow(QMainWindow):
         controller.mappings_changed.connect(self._restart_voice_worker_if_running)
         controller.hud_mode_requested.connect(self._switch_hud_mode)
         controller.draw_mode_changed.connect(self._on_draw_mode_changed)
+        controller.invisibility_changed.connect(self._on_invisibility_changed)
+        controller.background_capture_requested.connect(self._on_bg_capture_requested)
 
         self._setup_demo_shortcuts()
         self._select_page(0)
@@ -364,7 +366,9 @@ class MainWindow(QMainWindow):
         )
         self.camera_worker.frame_ready.connect(self.dashboard_view.camera_card.on_frame_ready)
         self.camera_worker.hand_updated.connect(self.controller.handle_hand_tracking)
+        self.camera_worker.invisibility_updated.connect(self.controller.handle_invisibility_status)
         self.camera_worker.status_changed.connect(self.controller.update_camera_status)
+        self.camera_worker.set_invisible(self.controller.invisible)
         self.camera_worker.start()
 
     def _stop_camera(self) -> None:
@@ -383,6 +387,14 @@ class MainWindow(QMainWindow):
     def _on_draw_mode_changed(self, active: bool) -> None:
         if self.camera_worker is not None:
             self.camera_worker.set_draw_mode(active)
+
+    def _on_invisibility_changed(self, enabled: bool) -> None:
+        if self.camera_worker is not None:
+            self.camera_worker.set_invisible(enabled)
+
+    def _on_bg_capture_requested(self, countdown_s: float) -> None:
+        if self.camera_worker is not None:
+            self.camera_worker.request_background_capture(countdown_s)
 
     def _on_gesture_enabled_changed(self, enabled: bool) -> None:
         if self.camera_worker is not None:

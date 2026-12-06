@@ -1,4 +1,4 @@
-"""Non-blocking OpenCV webcam + live Hand Gesture Recognition worker running on a QThread."""
+"""Non-blocking OpenCV webcam + live Hand Gesture Recognition + Option A Invisibility worker."""
 
 from __future__ import annotations
 
@@ -10,13 +10,15 @@ from PySide6.QtCore import QThread, Signal
 from PySide6.QtGui import QImage
 
 from gesturevoice.services.gesture_engine import GestureEngine, HandTrackingResult
+from gesturevoice.services.invisibility_engine import InvisibilityEngine, InvisibilityStatus
 
 
 class CameraWorker(QThread):
-    """Captures live frames from OpenCV, runs GestureEngine, and emits Qt-safe results."""
+    """Captures live frames from OpenCV, runs GestureEngine on raw frames, and applies InvisibilityEngine."""
 
     frame_ready = Signal(QImage, float, str)  # (frame, fps, "WxH")
     hand_updated = Signal(object)             # HandTrackingResult
+    invisibility_updated = Signal(object)     # InvisibilityStatus
     status_changed = Signal(str, bool)        # (status_message, is_live)
 
     def __init__(
@@ -37,11 +39,14 @@ class CameraWorker(QThread):
         self._gesture_enabled = gesture_enabled
         self._running = False
         self._pending_model_path: str | None = None
+        self._pending_bg_capture: float | None = None
+        self._pending_invisible: bool | None = None
 
         self.engine = GestureEngine(model_path=model_path)
         self.engine.update_tuning(sensitivity, smoothing)
         self.engine.set_small_hand_boost(small_hand_boost)
         self.engine.set_draw_mode(draw_mode)
+        self.invisibility = InvisibilityEngine()
 
     def set_mirror(self, mirror: bool) -> None:
         self._mirror = mirror
@@ -61,11 +66,19 @@ class CameraWorker(QThread):
     def request_model_reload(self, model_path: str) -> None:
         self._pending_model_path = model_path
 
+    def request_background_capture(self, countdown_s: float = 3.0) -> None:
+        """Schedule a clean empty-room background capture on the camera thread."""
+        self._pending_bg_capture = countdown_s
+
+    def set_invisible(self, enabled: bool) -> None:
+        self._pending_invisible = bool(enabled)
+
     def stop_capture(self) -> None:
         self._running = False
         if self.isRunning():
             self.wait(1800)
         self.engine.close()
+        self.invisibility.close()
 
     def _open_camera(self) -> cv2.VideoCapture | None:
         is_windows = platform.system() == "Windows"
@@ -74,14 +87,11 @@ class CameraWorker(QThread):
         for backend in backends:
             cap = cv2.VideoCapture(self._camera_index, backend)
             if cap is not None and cap.isOpened():
-                # MJPG lets most USB / laptop webcams deliver 720p at a full 30 fps
-                # (the default uncompressed YUY2 mode often drops to 5-10 fps at 720p)
                 cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)  # always process the newest frame
+                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
                 cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
                 cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
                 cap.set(cv2.CAP_PROP_FPS, 30)
-                # Allow a few warmup reads for USB webcams
                 for _ in range(6):
                     ok, frame = cap.read()
                     if ok and frame is not None and frame.size > 0:
@@ -120,6 +130,15 @@ class CameraWorker(QThread):
                         f"Camera #{self._camera_index} Live ({self.engine.engine_name})", True
                     )
 
+                if self._pending_bg_capture is not None:
+                    cd = self._pending_bg_capture
+                    self._pending_bg_capture = None
+                    self.invisibility.start_background_capture(cd)
+
+                if self._pending_invisible is not None:
+                    self.invisibility.set_enabled(self._pending_invisible)
+                    self._pending_invisible = None
+
                 ok, frame = cap.read()
                 if not ok or frame is None:
                     time.sleep(0.03)
@@ -128,20 +147,28 @@ class CameraWorker(QThread):
                 if self._mirror:
                     frame = cv2.flip(frame, 1)
 
-                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                raw_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
 
-                # Run live hand gesture recognition when enabled (isolated so frame errors never kill stream)
+                # Always run hand tracking on the RAW frame so raising both hands works EVEN WHILE INVISIBLE!
                 if self._gesture_enabled:
                     try:
-                        hand_result = self.engine.process_frame(rgb)
+                        hand_result = self.engine.process_frame(raw_rgb)
                     except Exception:
                         hand_result = HandTrackingResult(engine_name=self.engine.engine_name)
                 else:
                     hand_result = HandTrackingResult(engine_name=self.engine.engine_name)
                 self.hand_updated.emit(hand_result)
 
-                h, w, ch = rgb.shape
-                qt_img = QImage(rgb.data, w, h, ch * w, QImage.Format.Format_RGB888).copy()
+                # Apply Option A Empty-Room Invisibility Cloak to the displayed frame
+                try:
+                    display_rgb, inv_status = self.invisibility.apply(raw_rgb)
+                except Exception:
+                    display_rgb = raw_rgb
+                    inv_status = InvisibilityStatus()
+                self.invisibility_updated.emit(inv_status)
+
+                h, w, ch = display_rgb.shape
+                qt_img = QImage(display_rgb.data, w, h, ch * w, QImage.Format.Format_RGB888).copy()
 
                 frame_count += 1
                 now = time.perf_counter()
@@ -152,8 +179,9 @@ class CameraWorker(QThread):
                     last_fps_time = now
 
                 self.frame_ready.emit(qt_img, fps, f"{w}×{h}")
-                time.sleep(0.001)  # cap.read() already waits for the next frame
+                time.sleep(0.001)
         finally:
             cap.release()
             self.engine.close()
+            self.invisibility.close()
             self.status_changed.emit("Camera Off", False)

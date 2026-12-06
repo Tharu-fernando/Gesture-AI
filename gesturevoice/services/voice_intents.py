@@ -213,6 +213,13 @@ SYSTEM_COMMANDS: dict[str, tuple[str, str]] = {
     "lock screen": ("lock_screen", "Locked the screen"),
     "lock my computer": ("lock_screen", "Locked the screen"),
     "lock pc": ("lock_screen", "Locked the screen"),
+    "capture background": ("capture_bg", "Starting 3 second empty room background capture"),
+    "capture empty background": ("capture_bg", "Starting 3 second empty room background capture"),
+    "invisible mode": ("toggle_invisible", "Toggled invisibility mode"),
+    "make me invisible": ("invisible_on", "Activating invisibility cloak"),
+    "disappear": ("invisible_on", "Activating invisibility cloak"),
+    "become visible": ("invisible_off", "Deactivating invisibility cloak"),
+    "reappear": ("invisible_off", "Deactivating invisibility cloak"),
 }
 
 USER_FOLDERS: dict[str, str] = {

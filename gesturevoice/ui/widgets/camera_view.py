@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 )
 
 from gesturevoice.services.gesture_engine import HAND_CONNECTIONS, HandTrackingResult
+from gesturevoice.services.invisibility_engine import InvisibilityStatus
 from gesturevoice.state import AppController
 from gesturevoice.theme import COLORS
 
@@ -38,6 +39,7 @@ class _VideoCanvas(QWidget):
         self._is_live: bool = False
         self._video_draw_rect: QRectF = QRectF()
         self._hand_result: HandTrackingResult | None = None
+        self._inv_status: InvisibilityStatus = InvisibilityStatus()
 
         # Active simulated / detected gesture overlay state
         self._active_gesture_id: str = ""
@@ -73,6 +75,10 @@ class _VideoCanvas(QWidget):
 
     def set_hand_result(self, result: HandTrackingResult) -> None:
         self._hand_result = result
+        self.update()
+
+    def set_invisibility_status(self, status: InvisibilityStatus) -> None:
+        self._inv_status = status
         self.update()
 
     def show_gesture_effect(self, gesture_id: str, label: str, confidence: float) -> None:
@@ -134,6 +140,7 @@ class _VideoCanvas(QWidget):
             self._draw_live_hand_overlay(painter, self._video_draw_rect)
             self._draw_hud_chrome(painter, rect)
             self._draw_gesture_simulation(painter, rect)
+            self._draw_invisibility_overlays(painter, rect)
 
         # Paused dim banner
         if self.controller.gesture_paused and self.controller.gesture_enabled:
@@ -224,13 +231,51 @@ class _VideoCanvas(QWidget):
         )
 
     def _draw_live_hand_overlay(self, painter: QPainter, target: QRectF) -> None:
-        """Render real-time MediaPipe 21-pt skeleton or OpenCV contour & fingertips."""
+        """Render real-time MediaPipe 21-pt skeleton (1 or 2 hands) or OpenCV contour & fingertips."""
         res = self._hand_result
         if res is None or not res.hand_present or target.isEmpty():
+            return
+        # While fully invisible, hide single-hand skeleton so you truly look vanished
+        # (still show the hold ring when raising both hands to reappear!)
+        if self._inv_status.alpha > 0.65 and res.gesture_id != "g_both_hands_vanish":
             return
 
         def _map(pt: tuple[float, float]) -> QPointF:
             return QPointF(target.left() + pt[0] * target.width(), target.top() + pt[1] * target.height())
+
+        # Case 0: Both Hands Raised -> draw dual glowing violet/cyan skeletons + vanish progress ring
+        if res.gesture_id == "g_both_hands_vanish" and len(res.landmarks) == 21 and len(res.secondary_landmarks) == 21:
+            cloak_col = QColor(COLORS["accent_voice"])
+            cloak_col.setAlpha(220)
+            painter.setPen(QPen(cloak_col, 2.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            for hand_pts in (res.landmarks, res.secondary_landmarks):
+                for a_idx, b_idx in HAND_CONNECTIONS:
+                    painter.drawLine(_map(hand_pts[a_idx]), _map(hand_pts[b_idx]))
+                for idx, pt in enumerate(hand_pts):
+                    qp = _map(pt)
+                    painter.setBrush(QColor(COLORS["accent_vision"] if idx in {4, 8, 12, 16, 20} else "#E2E8F0"))
+                    painter.drawEllipse(qp, 5.0 if idx in {4, 8, 12, 16, 20} else 2.8, 5.0 if idx in {4, 8, 12, 16, 20} else 2.8)
+
+            # Progress ring right between both hands
+            c0 = _map(res.landmarks[9])
+            c1 = _map(res.secondary_landmarks[9])
+            mid = QPointF((c0.x() + c1.x()) * 0.5, (c0.y() + c1.y()) * 0.5)
+            if res.both_hands_hold_progress > 0.01:
+                arc_rect = QRectF(mid.x() - 34, mid.y() - 34, 68, 68)
+                painter.setPen(QPen(QColor(COLORS["accent_voice"]), 4.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                painter.setBrush(QColor(15, 23, 42, 160))
+                painter.drawEllipse(arc_rect)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawArc(arc_rect, 90 * 16, int(-res.both_hands_hold_progress * 360 * 16))
+            lbl = "Hold to Reappear" if self._inv_status.enabled else "Hold to Vanish"
+            pill = QRectF(mid.x() - 90, mid.y() + 42, 180, 26)
+            painter.setPen(QPen(cloak_col, 1.2))
+            painter.setBrush(QColor(15, 16, 36, 220))
+            painter.drawRoundedRect(pill, 13, 13)
+            painter.setPen(QColor("#EDE9FE"))
+            painter.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
+            painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, lbl)
+            return
 
         # Case 1: MediaPipe 21-point hand skeleton
         if len(res.landmarks) == 21:
@@ -497,6 +542,63 @@ class _VideoCanvas(QWidget):
             f"Detected: {self._active_gesture_label}  ({conf_pct}%)",
         )
 
+    def _draw_invisibility_overlays(self, painter: QPainter, rect: QRectF) -> None:
+        st = self._inv_status
+        cx, cy = rect.center().x(), rect.center().y()
+
+        # 1. Active 3-second Empty-Room Background Capture Countdown
+        if st.capturing_bg:
+            box = QRectF(cx - 170, cy - 64, 340, 128)
+            painter.setPen(QPen(QColor(COLORS["accent_vision"]), 1.8))
+            painter.setBrush(QColor(9, 14, 26, 225))
+            painter.drawRoundedRect(box, 16, 16)
+
+            if st.countdown_remaining > 0.0:
+                secs = int(math.ceil(st.countdown_remaining))
+                painter.setPen(QColor(COLORS["accent_vision"]))
+                painter.setFont(QFont("Segoe UI", 34, QFont.Weight.Bold))
+                painter.drawText(QRectF(box.left(), box.top() + 8, box.width(), 56), Qt.AlignmentFlag.AlignCenter, str(secs))
+                painter.setPen(QColor("#F1F5F9"))
+                painter.setFont(QFont("Segoe UI", 10, QFont.Weight.DemiBold))
+                painter.drawText(
+                    QRectF(box.left() + 12, box.top() + 72, box.width() - 24, 44),
+                    Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
+                    "Step out of camera view to capture your empty room...",
+                )
+            else:
+                painter.setPen(QColor(COLORS["accent_fusion"]))
+                painter.setFont(QFont("Segoe UI", 13, QFont.Weight.Bold))
+                painter.drawText(
+                    QRectF(box.left(), box.top() + 26, box.width(), 30),
+                    Qt.AlignmentFlag.AlignCenter,
+                    "Capturing Empty Room...",
+                )
+                bar_bg = QRectF(box.left() + 34, box.top() + 74, box.width() - 68, 12)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor("#1E293B"))
+                painter.drawRoundedRect(bar_bg, 6, 6)
+                painter.setBrush(QColor(COLORS["accent_fusion"]))
+                painter.drawRoundedRect(
+                    QRectF(bar_bg.left(), bar_bg.top(), bar_bg.width() * st.bg_capture_progress, bar_bg.height()),
+                    6,
+                    6,
+                )
+            return
+
+        # 2. Sleek top-center Invisibility Active badge
+        if st.enabled or st.alpha > 0.2:
+            badge_w = 310
+            badge = QRectF(cx - badge_w / 2, 58, badge_w, 28)
+            painter.setPen(QPen(QColor(COLORS["accent_voice"]), 1.2))
+            painter.setBrush(QColor(24, 16, 48, 215))
+            painter.drawRoundedRect(badge, 14, 14)
+            painter.setPen(QColor("#DDD6FE"))
+            painter.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
+            note = "INVISIBLE MODE  •  Raise both hands to reappear"
+            if not st.has_background:
+                note = "CLOAK ON (Click 'Capture BG' for empty room)"
+            painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, note)
+
     def _draw_paused_banner(self, painter: QPainter, rect: QRectF) -> None:
         banner_w = 270
         banner_rect = QRectF(rect.center().x() - banner_w / 2, 60, banner_w, 30)
@@ -522,32 +624,47 @@ class CameraViewCard(QFrame):
 
         # Header row
         header = QHBoxLayout()
-        header.setSpacing(10)
+        header.setSpacing(6)
 
         title_col = QVBoxLayout()
         title_col.setSpacing(2)
-        title = QLabel("Vision Feed — Hand Gestures")
+        title = QLabel("Vision Feed")
         title.setObjectName("SectionTitle")
-        self.subtitle = QLabel("Live OpenCV webcam + real-time hand tracker")
+        self.subtitle = QLabel("Live OpenCV webcam + hand tracker")
         self.subtitle.setObjectName("MutedLabel")
+        self.subtitle.setMinimumWidth(0)
+        self.subtitle.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         title_col.addWidget(title)
         title_col.addWidget(self.subtitle)
         header.addLayout(title_col, 1)
 
+        btn_pad = "padding: 6px 10px; font-size: 12px;"
+        self.bg_btn = QPushButton("Capture BG")
+        self.bg_btn.setStyleSheet(btn_pad)
+        self.bg_btn.setToolTip(
+            "Option A Invisibility: click and step aside for 3 seconds to capture your clean empty room.\n"
+            "Then raise both hands anytime to disappear from the camera!"
+        )
+        self.bg_btn.clicked.connect(lambda: controller.request_background_capture(3.0))
+
         self.mirror_btn = QPushButton("Mirror")
+        self.mirror_btn.setStyleSheet(btn_pad)
         self.mirror_btn.setCheckable(True)
         self.mirror_btn.setChecked(controller.settings.mirror_camera)
         self.mirror_btn.clicked.connect(self._on_mirror_clicked)
 
         self.pause_btn = QPushButton("Pause")
+        self.pause_btn.setStyleSheet(btn_pad)
         self.pause_btn.clicked.connect(self._on_pause_clicked)
 
-        self.camera_btn = QPushButton("Camera: On")
+        self.camera_btn = QPushButton("Cam: On")
         self.camera_btn.setObjectName("PrimaryButton")
+        self.camera_btn.setStyleSheet(btn_pad)
         self.camera_btn.setCheckable(True)
         self.camera_btn.setChecked(controller.camera_enabled)
         self.camera_btn.clicked.connect(self._on_camera_clicked)
 
+        header.addWidget(self.bg_btn)
         header.addWidget(self.mirror_btn)
         header.addWidget(self.pause_btn)
         header.addWidget(self.camera_btn)
@@ -559,6 +676,7 @@ class CameraViewCard(QFrame):
 
         # Connect controller signals
         controller.hand_tracked.connect(self.canvas.set_hand_result)
+        controller.invisibility_status_changed.connect(self._on_invisibility_status)
         controller.gesture_detected.connect(self.canvas.show_gesture_effect)
         controller.gesture_paused_changed.connect(self._sync_pause_button)
         controller.camera_enabled_changed.connect(self._sync_camera_button)
@@ -568,6 +686,15 @@ class CameraViewCard(QFrame):
 
     def on_frame_ready(self, image: QImage, fps: float, resolution: str) -> None:
         self.canvas.set_frame(image, fps, resolution)
+
+    def _on_invisibility_status(self, status: InvisibilityStatus) -> None:
+        self.canvas.set_invisibility_status(status)
+        if status.capturing_bg:
+            self.bg_btn.setText("Capturing...")
+        elif status.has_background:
+            self.bg_btn.setText("BG Ready ✓")
+        else:
+            self.bg_btn.setText("Capture BG")
 
     def on_camera_status(self, status_text: str, is_live: bool) -> None:
         if is_live:
@@ -593,7 +720,7 @@ class CameraViewCard(QFrame):
     def _sync_camera_button(self, enabled: bool) -> None:
         self.camera_btn.blockSignals(True)
         self.camera_btn.setChecked(enabled)
-        self.camera_btn.setText("Camera: On" if enabled else "Camera: Off")
+        self.camera_btn.setText("Cam: On" if enabled else "Cam: Off")
         self.camera_btn.blockSignals(False)
         if not enabled:
             self.canvas.set_offline("Camera turned off")
