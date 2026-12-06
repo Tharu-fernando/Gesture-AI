@@ -170,6 +170,17 @@ def default_mappings() -> list[CommandMapping]:
             enabled=True,
             hotkey_hint="4",
         ),
+        CommandMapping(
+            id="g_both_hands_vanish",
+            modality="gesture",
+            trigger="Both Hands Raised",
+            action="Disappear / Reappear on camera (Invisibility Cloak)",
+            description="Show both hands for ~0.45s to smoothly vanish into your captured empty-room background. "
+            "Click 'Capture BG' first and step aside for 3 seconds for the cleanest invisibility effect.",
+            category="Camera",
+            enabled=True,
+            hotkey_hint="",
+        ),
         # --- Voice Commands ---
         CommandMapping(
             id="v_open_chrome",

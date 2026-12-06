@@ -25,6 +25,7 @@ from gesturevoice.services.ai_answer import (
     save_key,
 )
 from gesturevoice.services.gesture_engine import HandTrackingResult
+from gesturevoice.services.invisibility_engine import InvisibilityStatus
 from gesturevoice.services.smart_assistant import (
     AssistantPlan,
     YouTubeResolution,
@@ -74,6 +75,9 @@ class AppController(QObject):
     voice_enabled_changed = Signal(bool)
     os_control_enabled_changed = Signal(bool)
     draw_mode_changed = Signal(bool)                   # True while Paint Draw Mode gestures are active
+    invisibility_changed = Signal(bool)                # True while Option A invisibility cloak is active
+    invisibility_status_changed = Signal(object)       # InvisibilityStatus per frame
+    background_capture_requested = Signal(float)       # countdown seconds for empty-room capture
 
     # Live AI detection & execution signals
     hand_tracked = Signal(object)                      # HandTrackingResult
@@ -114,6 +118,8 @@ class AppController(QObject):
         self._os_control_enabled: bool = True          # Real OS mouse/scroll/apps/screenshot execution
         self._speech_active: bool = False
         self._gesture_busy: bool = False
+        self._invisible: bool = False
+        self._has_clean_bg: bool = False
 
         self._last_gesture: str = "Idle"
         self._last_voice: str = "Listening..."
@@ -302,6 +308,79 @@ class AppController(QObject):
             )
         )
 
+    # --- Option A Empty-Room Invisibility Controls ---
+
+    @property
+    def invisible(self) -> bool:
+        return self._invisible
+
+    @property
+    def has_clean_background(self) -> bool:
+        return self._has_clean_bg
+
+    def request_background_capture(self, countdown_s: float = 3.0) -> None:
+        """Start a 3-second countdown to snapshot the empty room background."""
+        self.background_capture_requested.emit(countdown_s)
+        self._speak_feedback("Step out of the camera for three seconds to capture your empty room.")
+        self.log_event(
+            ActivityEvent.create(
+                modality="system",
+                trigger="Capture Background",
+                action=f"Step aside — capturing clean empty-room background in {int(countdown_s)}s...",
+                confidence=1.0,
+                status="info",
+            )
+        )
+
+    def set_invisible(self, enabled: bool, source: str = "UI") -> None:
+        enabled = bool(enabled)
+        if self._invisible == enabled:
+            return
+        self._invisible = enabled
+        self.invisibility_changed.emit(enabled)
+        if enabled:
+            if self._has_clean_bg:
+                msg = "Invisibility cloak active (empty-room background)"
+                spoken = "Invisibility mode on."
+            else:
+                msg = "Invisibility cloak active (click Capture BG & step aside 3s for pure empty room)"
+                spoken = "Invisibility mode on. Click Capture Background and step aside for full room invisibility."
+        else:
+            msg = "Invisibility cloak off — visible on camera"
+            spoken = "You are visible again."
+        self._last_gesture = "Invisible Mode ON" if enabled else "Visible"
+        self._command_count += 1
+        self._speak_feedback(spoken)
+        self.gesture_detected.emit("g_both_hands_vanish", "Both Hands • Invisibility", 0.98)
+        self.log_event(
+            ActivityEvent.create(
+                modality="gesture" if "hand" in source.lower() else "system",
+                trigger=source,
+                action=msg,
+                confidence=0.98,
+                status="executed",
+            )
+        )
+
+    def toggle_invisibility(self, source: str = "Both Hands") -> bool:
+        self.set_invisible(not self._invisible, source=source)
+        return self._invisible
+
+    def handle_invisibility_status(self, status: InvisibilityStatus) -> None:
+        self._has_clean_bg = status.has_background
+        self.invisibility_status_changed.emit(status)
+        if status.just_captured:
+            self._speak_feedback("Empty room background captured. Raise both hands anytime to disappear.")
+            self.log_event(
+                ActivityEvent.create(
+                    modality="system",
+                    trigger="Background Ready",
+                    action="Empty-room background captured — raise both hands to vanish!",
+                    confidence=1.0,
+                    status="executed",
+                )
+            )
+
     # --- Live AI Hand Tracking Pipeline ---
 
     def handle_hand_tracking(self, result: HandTrackingResult) -> None:
@@ -335,6 +414,12 @@ class AppController(QObject):
                 gid = "g_draw_hover"  # drawing disabled -> pen just hovers
         mapping = self.find_mapping("g_index_move" if gid == "g_draw_hover" else gid)
         if mapping is None or not mapping.enabled:
+            return
+
+        # 0. Both Hands Raised -> toggle Option A Invisibility Cloak (works even when gestures paused or invisible!)
+        if gid == "g_both_hands_vanish":
+            if result.discrete_trigger:
+                self.toggle_invisibility(source="Both Hands Raised")
             return
 
         # 1. Open Palm (debounced rising edge toggles Pause / Resume)
@@ -767,8 +852,25 @@ class AppController(QObject):
                     msg = self.executor.open_folder(intent.action)
                     spoken_confirm = msg
                 elif intent.kind == "system":
-                    msg = self.executor.system_action(intent.action)
-                    spoken_confirm = msg
+                    if intent.action == "capture_bg":
+                        self.request_background_capture(3.0)
+                        msg = "Capturing empty-room background in 3 seconds"
+                        spoken_confirm = ""
+                    elif intent.action == "toggle_invisible":
+                        self.toggle_invisibility(source="Voice Command")
+                        msg = "Toggled invisibility mode"
+                        spoken_confirm = ""
+                    elif intent.action == "invisible_on":
+                        self.set_invisible(True, source="Voice Command")
+                        msg = "Invisibility mode activated"
+                        spoken_confirm = ""
+                    elif intent.action == "invisible_off":
+                        self.set_invisible(False, source="Voice Command")
+                        msg = "Invisibility mode deactivated"
+                        spoken_confirm = ""
+                    else:
+                        msg = self.executor.system_action(intent.action)
+                        spoken_confirm = msg
                 elif intent.kind == "type_text":
                     msg = self.executor.type_text(intent.query)
                     spoken_confirm = "Typed your text."

@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -125,17 +126,22 @@ class VoiceEngineCard(QFrame):
         title.setObjectName("SectionTitle")
         self.subtitle = QLabel("Always listening  •  English (US)")
         self.subtitle.setObjectName("MutedLabel")
+        self.subtitle.setMinimumWidth(0)
+        self.subtitle.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         title_col.addWidget(title)
         title_col.addWidget(self.subtitle)
         header.addLayout(title_col, 1)
 
+        btn_pad = "padding: 6px 10px; font-size: 12px;"
         self.ptt_btn = QPushButton("Hold to Speak")
+        self.ptt_btn.setStyleSheet(btn_pad)
         self.ptt_btn.setToolTip("Optional: hold while speaking a command, or just speak hands-free anytime")
         self.ptt_btn.pressed.connect(self._on_ptt_pressed)
         self.ptt_btn.released.connect(self._on_ptt_released)
 
         self.mic_btn = QPushButton("Mic: On")
         self.mic_btn.setObjectName("VoiceButton")
+        self.mic_btn.setStyleSheet(btn_pad)
         self.mic_btn.setCheckable(True)
         self.mic_btn.setChecked(controller.voice_enabled)
         self.mic_btn.clicked.connect(self._on_mic_toggled)

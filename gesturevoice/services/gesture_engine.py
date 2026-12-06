@@ -48,8 +48,11 @@ class HandTrackingResult:
 
     engine_name: str = "OpenCV Local Tracker"
     hand_present: bool = False
+    hand_count: int = 0
     # Normalized (0..1) 21-point landmarks (MediaPipe) or key points (OpenCV fallback)
     landmarks: list[tuple[float, float]] = field(default_factory=list)
+    # Second hand 21-point landmarks when both hands are visible
+    secondary_landmarks: list[tuple[float, float]] = field(default_factory=list)
     # Normalized contour polygon (used by OpenCV fallback overlay)
     contour_points: list[tuple[float, float]] = field(default_factory=list)
     # Normalized fingertip coordinates (used by OpenCV fallback overlay)
@@ -57,17 +60,18 @@ class HandTrackingResult:
 
     # Recognized gesture state
     # g_index_move | g_pinch_click | g_double_click | g_two_fingers_up | g_two_fingers_side |
-    # g_open_palm | g_draw_hover | g_draw_pen | g_draw_undo | ""
+    # g_open_palm | g_both_hands_vanish | g_draw_hover | g_draw_pen | g_draw_undo | ""
     gesture_id: str = ""
     gesture_label: str = ""
     confidence: float = 0.0
-    discrete_trigger: bool = False  # True on debounced rising-edge events (click, pause toggle, undo)
+    discrete_trigger: bool = False  # True on debounced rising-edge events (click, pause toggle, undo, vanish)
 
     # Continuous control payloads
     pointer_xy: tuple[float, float] | None = None  # Normalized (0..1, 0..1) target screen coords
     scroll_delta: int = 0                          # Positive = scroll up, Negative = scroll down
     hscroll_delta: int = 0                         # Positive = hand moved right, Negative = left
     palm_hold_progress: float = 0.0                # 0..1 visual hold ring while showing Open Palm
+    both_hands_hold_progress: float = 0.0          # 0..1 visual hold ring while showing Both Hands
     hold_progress: float = 0.0                     # 0..1 hold ring for Draw Mode undo
     draw_mode: bool = False
     zoom_assisted: bool = False                    # True when found via Small-Hand Boost crop
@@ -425,11 +429,11 @@ class GestureEngine:
 
             min_conf = self._detection_confidence()
 
-            def _make(mode):
+            def _make(mode, hands: int = 2):
                 return vision.HandLandmarker.create_from_options(
                     vision.HandLandmarkerOptions(
                         base_options=BaseOptions(model_asset_path=str(self._model_path)),
-                        num_hands=1,
+                        num_hands=hands,
                         min_hand_detection_confidence=min_conf,
                         min_hand_presence_confidence=min_conf,
                         min_tracking_confidence=0.4 if self._small_hand_boost else 0.45,
@@ -437,8 +441,8 @@ class GestureEngine:
                     )
                 )
 
-            self._detector = _make(vision.RunningMode.VIDEO)
-            self._image_detector = _make(vision.RunningMode.IMAGE) if self._small_hand_boost else None
+            self._detector = _make(vision.RunningMode.VIDEO, hands=2)
+            self._image_detector = _make(vision.RunningMode.IMAGE, hands=1) if self._small_hand_boost else None
             self._built_sensitivity = self._sensitivity
             self._mode = "mediapipe"
         except Exception:
@@ -522,11 +526,39 @@ class GestureEngine:
         pts: list[tuple[float, float]] | None = None
         handedness = None
         if detection.hand_landmarks:
+            # Check for BOTH HANDS raised simultaneously -> toggle Invisibility Cloak!
+            if len(detection.hand_landmarks) >= 2:
+                pts0 = [(float(lm.x), float(lm.y)) for lm in detection.hand_landmarks[0]]
+                pts1 = [(float(lm.x), float(lm.y)) for lm in detection.hand_landmarks[1]]
+                # Ensure the two detections are genuinely two distinct hands (wrists separated)
+                if _dist(pts0[0], pts1[0]) > 0.08:
+                    res.hand_present = True
+                    res.hand_count = 2
+                    res.landmarks = pts0
+                    res.secondary_landmarks = pts1
+                    conf = 0.96
+                    if detection.handedness and detection.handedness[0]:
+                        conf = float(detection.handedness[0][0].score)
+                    fired, hold_prog = self._state.check_hold("both_hands_vanish", True, hold_s=0.45, cooldown_s=1.8)
+                    res.gesture_id = "g_both_hands_vanish"
+                    res.gesture_label = "Both Hands • Vanish"
+                    res.confidence = conf
+                    res.discrete_trigger = fired
+                    res.both_hands_hold_progress = hold_prog
+                    self._state.reset_scroll()
+                    self._state.check_open_palm_toggle(False)
+                    self._state.release_pen()
+                    return res
+
+            self._state.check_hold("both_hands_vanish", False)
             pts = [(float(lm.x), float(lm.y)) for lm in detection.hand_landmarks[0]]
             handedness = detection.handedness
         elif self._small_hand_boost:
+            self._state.check_hold("both_hands_vanish", False)
             pts, handedness = self._detect_zoomed(rgb_frame)
             res.zoom_assisted = pts is not None
+        else:
+            self._state.check_hold("both_hands_vanish", False)
 
         if not pts:
             self._state.reset()
@@ -534,6 +566,7 @@ class GestureEngine:
 
         self._remember_hand(pts, w, h)
         res.hand_present = True
+        res.hand_count = 1
         res.landmarks = pts
 
         conf = 0.95
