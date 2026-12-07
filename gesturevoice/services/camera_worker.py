@@ -11,14 +11,17 @@ from PySide6.QtGui import QImage
 
 from gesturevoice.services.gesture_engine import GestureEngine, HandTrackingResult
 from gesturevoice.services.invisibility_engine import InvisibilityEngine, InvisibilityStatus
+from gesturevoice.services.virtual_camera import OBSVirtualCamOutput
 
 
 class CameraWorker(QThread):
-    """Captures live frames from OpenCV, runs GestureEngine on raw frames, and applies InvisibilityEngine."""
+    """Captures live frames from OpenCV, runs GestureEngine on raw frames, applies InvisibilityEngine,
+    and optionally streams clean frames to OBS Virtual Camera for Discord / Zoom / Meet."""
 
     frame_ready = Signal(QImage, float, str)  # (frame, fps, "WxH")
     hand_updated = Signal(object)             # HandTrackingResult
     invisibility_updated = Signal(object)     # InvisibilityStatus
+    virtual_cam_status = Signal(bool, str)    # (active, status_message)
     status_changed = Signal(str, bool)        # (status_message, is_live)
 
     def __init__(
@@ -41,12 +44,14 @@ class CameraWorker(QThread):
         self._pending_model_path: str | None = None
         self._pending_bg_capture: float | None = None
         self._pending_invisible: bool | None = None
+        self._pending_vcam: bool | None = None
 
         self.engine = GestureEngine(model_path=model_path)
         self.engine.update_tuning(sensitivity, smoothing)
         self.engine.set_small_hand_boost(small_hand_boost)
         self.engine.set_draw_mode(draw_mode)
         self.invisibility = InvisibilityEngine()
+        self.virtual_cam = OBSVirtualCamOutput()
 
     def set_mirror(self, mirror: bool) -> None:
         self._mirror = mirror
@@ -73,52 +78,65 @@ class CameraWorker(QThread):
     def set_invisible(self, enabled: bool) -> None:
         self._pending_invisible = bool(enabled)
 
+    def set_virtual_cam_enabled(self, enabled: bool) -> None:
+        self._pending_vcam = bool(enabled)
+
     def stop_capture(self) -> None:
         self._running = False
         if self.isRunning():
             self.wait(1800)
         self.engine.close()
         self.invisibility.close()
+        self.virtual_cam.stop()
 
-    def _open_camera(self) -> cv2.VideoCapture | None:
+    def _open_camera(self) -> tuple[cv2.VideoCapture | None, str]:
+        """Open the laptop webcam, preferring Media Foundation (30 FPS HD on Windows UVC webcams)."""
         is_windows = platform.system() == "Windows"
-        backends = [cv2.CAP_DSHOW, cv2.CAP_MSMF, cv2.CAP_ANY] if is_windows else [cv2.CAP_ANY]
+        backends = (
+            [("MSMF", cv2.CAP_MSMF), ("DSHOW", cv2.CAP_DSHOW), ("AUTO", cv2.CAP_ANY)]
+            if is_windows
+            else [("AUTO", cv2.CAP_ANY)]
+        )
 
-        for backend in backends:
+        for label, backend in backends:
             cap = cv2.VideoCapture(self._camera_index, backend)
             if cap is not None and cap.isOpened():
+                # MJPG enables full 30 FPS at 1280x720 on USB2.0 HD laptop webcams
                 cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
                 cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
                 cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
                 cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
                 cap.set(cv2.CAP_PROP_FPS, 30)
-                for _ in range(6):
+                for _ in range(8):
                     ok, frame = cap.read()
                     if ok and frame is not None and frame.size > 0:
-                        return cap
-                    time.sleep(0.04)
+                        return cap, label
+                    time.sleep(0.03)
             if cap is not None:
                 cap.release()
-        return None
+        return None, ""
 
     def run(self) -> None:
         self._running = True
-        self.status_changed.emit(f"Connecting to Camera #{self._camera_index}...", False)
+        self.status_changed.emit(f"Connecting to Laptop Camera #{self._camera_index}...", False)
 
-        cap = self._open_camera()
+        cap, backend_label = self._open_camera()
         if cap is None:
             self.status_changed.emit(
-                f"No webcam detected on Camera #{self._camera_index} (Simulator & voice still active)",
+                f"Camera #{self._camera_index} unavailable or in use by another app (switch Discord to 'OBS Virtual Camera')",
                 False,
             )
             self._running = False
             return
 
-        self.status_changed.emit(f"Camera #{self._camera_index} Live ({self.engine.engine_name})", True)
+        self.status_changed.emit(
+            f"Camera #{self._camera_index} Live ({backend_label} • {self.engine.engine_name})", True
+        )
 
         frame_count = 0
         fps = 0.0
         last_fps_time = time.perf_counter()
+        consecutive_failures = 0
 
         try:
             while self._running:
@@ -127,7 +145,7 @@ class CameraWorker(QThread):
                     self._pending_model_path = None
                     self.engine.load_model(new_path)
                     self.status_changed.emit(
-                        f"Camera #{self._camera_index} Live ({self.engine.engine_name})", True
+                        f"Camera #{self._camera_index} Live ({backend_label} • {self.engine.engine_name})", True
                     )
 
                 if self._pending_bg_capture is not None:
@@ -139,10 +157,38 @@ class CameraWorker(QThread):
                     self.invisibility.set_enabled(self._pending_invisible)
                     self._pending_invisible = None
 
+                if self._pending_vcam is not None:
+                    want = self._pending_vcam
+                    self._pending_vcam = None
+                    if want:
+                        ok_v, msg_v = self.virtual_cam.start()
+                        self.virtual_cam_status.emit(ok_v, msg_v)
+                    else:
+                        self.virtual_cam.stop()
+                        self.virtual_cam_status.emit(False, "Virtual Cam Off")
+
                 ok, frame = cap.read()
                 if not ok or frame is None:
-                    time.sleep(0.03)
+                    consecutive_failures += 1
+                    if consecutive_failures >= 20:
+                        # Auto-recover if laptop webcam slept or briefly disconnected
+                        self.status_changed.emit(f"Reconnecting Camera #{self._camera_index}...", False)
+                        cap.release()
+                        time.sleep(0.4)
+                        cap, backend_label = self._open_camera()
+                        if cap is None:
+                            self.status_changed.emit(
+                                f"Camera #{self._camera_index} lost (in use by another app?)", False
+                            )
+                            break
+                        consecutive_failures = 0
+                        self.status_changed.emit(
+                            f"Camera #{self._camera_index} Live ({backend_label} • {self.engine.engine_name})", True
+                        )
+                    else:
+                        time.sleep(0.025)
                     continue
+                consecutive_failures = 0
 
                 if self._mirror:
                     frame = cv2.flip(frame, 1)
@@ -167,6 +213,13 @@ class CameraWorker(QThread):
                     inv_status = InvisibilityStatus()
                 self.invisibility_updated.emit(inv_status)
 
+                # Stream clean display frame (including Option A Invisibility!) to OBS Virtual Camera
+                if self.virtual_cam.active:
+                    try:
+                        self.virtual_cam.send_rgb(display_rgb)
+                    except Exception:
+                        pass
+
                 h, w, ch = display_rgb.shape
                 qt_img = QImage(display_rgb.data, w, h, ch * w, QImage.Format.Format_RGB888).copy()
 
@@ -181,7 +234,10 @@ class CameraWorker(QThread):
                 self.frame_ready.emit(qt_img, fps, f"{w}×{h}")
                 time.sleep(0.001)
         finally:
-            cap.release()
+            if cap is not None:
+                cap.release()
             self.engine.close()
             self.invisibility.close()
+            self.virtual_cam.stop()
+            self.virtual_cam_status.emit(False, "Virtual Cam Off")
             self.status_changed.emit("Camera Off", False)
