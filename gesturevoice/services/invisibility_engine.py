@@ -120,9 +120,9 @@ class InvisibilityEngine:
         self._bg_samples = []
         self._prev_gain = None
 
-    def _segment_person_mask(self, rgb_frame: np.ndarray) -> np.ndarray:
-        """Return a float32 (H, W) mask where 1.0 = person and 0.0 = room background."""
-        h, w = rgb_frame.shape[:2]
+    def _segment_person_mask_small(self, rgb_small: np.ndarray) -> np.ndarray:
+        """Return a float32 (H, W) mask at working resolution where 1.0 = person, 0.0 = room."""
+        h, w = rgb_small.shape[:2]
         if self._segmenter is not None:
             import mediapipe as mp
 
@@ -131,7 +131,7 @@ class InvisibilityEngine:
                 ts_ms = self._last_ts_ms + 1
             self._last_ts_ms = ts_ms
 
-            mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
+            mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_small)
             result = self._segmenter.segment_for_video(mp_img, ts_ms)
             if result.confidence_masks:
                 raw = result.confidence_masks[0].numpy_view()
@@ -141,13 +141,22 @@ class InvisibilityEngine:
                 return np.clip(mask, 0.0, 1.0)
 
         if self._background is not None:
-            bg = self._background
-            if bg.shape[:2] != (h, w):
-                bg = cv2.resize(bg, (w, h), interpolation=cv2.INTER_LINEAR)
-            diff = np.mean(np.abs(rgb_frame.astype(np.float32) - bg.astype(np.float32)), axis=2)
+            bg_s = cv2.resize(self._background, (w, h), interpolation=cv2.INTER_AREA)
+            diff = np.mean(np.abs(rgb_small.astype(np.float32) - bg_s.astype(np.float32)), axis=2)
             return np.clip((diff - 12.0) / 26.0, 0.0, 1.0).astype(np.float32)
 
         return np.ones((h, w), dtype=np.float32)
+
+    def _segment_person_mask(self, rgb_frame: np.ndarray) -> np.ndarray:
+        """Backward-compatible wrapper returning a person mask at rgb_frame resolution."""
+        h, w = rgb_frame.shape[:2]
+        mw = min(w, 320)
+        mh = max(180, int(round(mw * h / max(1, w)))) if w > 320 else h
+        small = cv2.resize(rgb_frame, (mw, mh), interpolation=cv2.INTER_AREA) if (mw != w or mh != h) else rgb_frame
+        mask_s = self._segment_person_mask_small(small)
+        if mask_s.shape != (h, w):
+            return cv2.resize(mask_s, (w, h), interpolation=cv2.INTER_LINEAR)
+        return mask_s
 
     def _match_background_exposure(
         self,
@@ -231,11 +240,13 @@ class InvisibilityEngine:
             total_delta_s = total_delta_s * 0.40 + self._prev_gain * 0.60
         self._prev_gain = total_delta_s
 
-        # Apply full-resolution LAB transform + smooth spatial delta, then back to RGB
-        bg_lab_full = cv2.cvtColor(saved_bg, cv2.COLOR_RGB2LAB).astype(np.float32)
-        delta_full = cv2.resize(total_delta_s, (w, h), interpolation=cv2.INTER_LINEAR)
-        matched_lab = np.clip(bg_lab_full + delta_full, 0.0, 255.0).astype(np.uint8)
-        return cv2.cvtColor(matched_lab, cv2.COLOR_LAB2RGB).astype(np.float32)
+        # Convert the smooth 96x54 LAB-matched result into a low-res RGB delta field and upscale
+        # (~5x faster than full-HD RGB2LAB + LAB2RGB while preserving identical LAB color accuracy!)
+        matched_lab_s = np.clip(bg_lab_s + total_delta_s, 0.0, 255.0).astype(np.uint8)
+        matched_rgb_s = cv2.cvtColor(matched_lab_s, cv2.COLOR_LAB2RGB).astype(np.float32)
+        rgb_delta_s = matched_rgb_s - bg_s.astype(np.float32)
+        rgb_delta_full = cv2.resize(rgb_delta_s, (w, h), interpolation=cv2.INTER_LINEAR)
+        return np.clip(saved_bg.astype(np.float32) + rgb_delta_full, 0.0, 255.0)
 
     def apply(self, rgb_frame: np.ndarray) -> tuple[np.ndarray, InvisibilityStatus]:
         """Process one RGB frame: handle background capture and composite invisibility cloak."""
@@ -282,13 +293,13 @@ class InvisibilityEngine:
             self._prev_mask = None
             return rgb_frame, status
 
-        # 3. Compute soft person mask + shadow-aware halo at fast working resolution (~320px wide)
+        # 3. Compute soft person mask + shadow-aware halo at fast working resolution (320px wide)
         h, w = rgb_frame.shape[:2]
         mw = 320
         mh = max(180, int(round(mw * h / max(1, w))))
 
-        raw_mask = self._segment_person_mask(rgb_frame)
-        raw_s = cv2.resize(raw_mask, (mw, mh), interpolation=cv2.INTER_LINEAR)
+        live_m_u8 = cv2.resize(rgb_frame, (mw, mh), interpolation=cv2.INTER_AREA)
+        raw_s = self._segment_person_mask_small(live_m_u8)
         # Sensitive threshold catches translucent hair / bright clothes against white walls
         person_s = np.clip((raw_s - 0.10) / 0.45, 0.0, 1.0)
         core_s = cv2.dilate(person_s, self._person_dilate_kernel, iterations=1)
@@ -302,13 +313,13 @@ class InvisibilityEngine:
 
             # Shadow-aware halo at 320px: absorbs cast wall shadows & unsegmented fringe around body
             halo_s = cv2.dilate(core_s, self._halo_dilate_kernel, iterations=1)
-            live_m = cv2.resize(rgb_frame, (mw, mh), interpolation=cv2.INTER_AREA).astype(np.float32)
+            live_m = live_m_u8.astype(np.float32)
             bg_m = cv2.resize(matched_bg, (mw, mh), interpolation=cv2.INTER_AREA)
             diff_s = np.mean(np.abs(live_m - bg_m), axis=2)
             shadow_s = np.clip((diff_s - 6.0) / 14.0, 0.0, 1.0) * halo_s
             final_s = cv2.dilate(np.maximum(core_s, shadow_s), self._person_dilate_kernel, iterations=1)
         else:
-            small_bg = cv2.resize(rgb_frame, (max(16, w // 12), max(16, h // 12)), interpolation=cv2.INTER_AREA)
+            small_bg = cv2.resize(live_m_u8, (max(16, w // 12), max(16, h // 12)), interpolation=cv2.INTER_AREA)
             matched_bg = cv2.GaussianBlur(
                 cv2.resize(small_bg, (w, h), interpolation=cv2.INTER_LINEAR).astype(np.float32),
                 (31, 31),

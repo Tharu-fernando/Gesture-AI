@@ -220,6 +220,13 @@ SYSTEM_COMMANDS: dict[str, tuple[str, str]] = {
     "disappear": ("invisible_on", "Activating invisibility cloak"),
     "become visible": ("invisible_off", "Deactivating invisibility cloak"),
     "reappear": ("invisible_off", "Deactivating invisibility cloak"),
+    "start virtual camera": ("vcam_on", "Starting Virtual Camera for Discord and video calls"),
+    "enable virtual camera": ("vcam_on", "Starting Virtual Camera for Discord and video calls"),
+    "stop virtual camera": ("vcam_off", "Stopped Virtual Camera"),
+    "disable virtual camera": ("vcam_off", "Stopped Virtual Camera"),
+    "open stream window": ("open_stream", "Opened clean Stream Pop-Out window"),
+    "stream pop out": ("open_stream", "Opened clean Stream Pop-Out window"),
+    "pop out stream": ("open_stream", "Opened clean Stream Pop-Out window"),
 }
 
 USER_FOLDERS: dict[str, str] = {

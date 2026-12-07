@@ -78,6 +78,9 @@ class AppController(QObject):
     invisibility_changed = Signal(bool)                # True while Option A invisibility cloak is active
     invisibility_status_changed = Signal(object)       # InvisibilityStatus per frame
     background_capture_requested = Signal(float)       # countdown seconds for empty-room capture
+    virtual_cam_requested = Signal(bool)               # True -> start OBS Virtual Camera output
+    virtual_cam_status_changed = Signal(bool, str)     # (active, message)
+    stream_popout_requested = Signal()                 # open clean HUD-free stream pop-out window
 
     # Live AI detection & execution signals
     hand_tracked = Signal(object)                      # HandTrackingResult
@@ -120,6 +123,7 @@ class AppController(QObject):
         self._gesture_busy: bool = False
         self._invisible: bool = False
         self._has_clean_bg: bool = False
+        self._virtual_cam_active: bool = False
 
         self._last_gesture: str = "Idle"
         self._last_voice: str = "Listening..."
@@ -317,6 +321,40 @@ class AppController(QObject):
     @property
     def has_clean_background(self) -> bool:
         return self._has_clean_bg
+
+    @property
+    def virtual_cam_active(self) -> bool:
+        return self._virtual_cam_active
+
+    def set_virtual_cam_enabled(self, enabled: bool) -> None:
+        self.virtual_cam_requested.emit(bool(enabled))
+
+    def handle_virtual_cam_status(self, active: bool, message: str) -> None:
+        was = self._virtual_cam_active
+        self._virtual_cam_active = active
+        self.virtual_cam_status_changed.emit(active, message)
+        if active != was or (not active and "already in use" in message.lower()):
+            self.log_event(
+                ActivityEvent.create(
+                    modality="system",
+                    trigger="Virtual Camera",
+                    action=message,
+                    confidence=1.0,
+                    status="executed" if active else "info",
+                )
+            )
+
+    def open_stream_popout(self) -> None:
+        self.stream_popout_requested.emit()
+        self.log_event(
+            ActivityEvent.create(
+                modality="system",
+                trigger="Stream Pop-Out",
+                action="Opened clean HUD-free Stream Pop-Out window for Discord / OBS",
+                confidence=1.0,
+                status="info",
+            )
+        )
 
     def request_background_capture(self, countdown_s: float = 3.0) -> None:
         """Start a 3-second countdown to snapshot the empty room background."""
@@ -868,6 +906,18 @@ class AppController(QObject):
                         self.set_invisible(False, source="Voice Command")
                         msg = "Invisibility mode deactivated"
                         spoken_confirm = ""
+                    elif intent.action == "vcam_on":
+                        self.set_virtual_cam_enabled(True)
+                        msg = "Starting OBS Virtual Camera output"
+                        spoken_confirm = "Starting virtual camera for Discord."
+                    elif intent.action == "vcam_off":
+                        self.set_virtual_cam_enabled(False)
+                        msg = "Stopped Virtual Camera output"
+                        spoken_confirm = "Virtual camera stopped."
+                    elif intent.action == "open_stream":
+                        self.open_stream_popout()
+                        msg = "Opened clean Stream Pop-Out window"
+                        spoken_confirm = "Opened the stream pop out window."
                     else:
                         msg = self.executor.system_action(intent.action)
                         spoken_confirm = msg

@@ -23,6 +23,7 @@ from gesturevoice.services.voice_worker import VoiceWorker
 from gesturevoice.state import AppController
 from gesturevoice.theme import COLORS
 from gesturevoice.ui.floating_hud import FloatingHUD
+from gesturevoice.ui.stream_window import StreamPopoutWindow
 from gesturevoice.ui.views.dashboard_view import DashboardView
 from gesturevoice.ui.views.mappings_view import MappingsView
 from gesturevoice.ui.views.settings_view import SettingsView
@@ -38,8 +39,9 @@ class MainWindow(QMainWindow):
         self.resize(1280, 820)
         self.setMinimumSize(1020, 680)
 
-        # Floating HUD instance
+        # Floating HUD & Clean Stream Pop-Out window instances
         self.floating_hud = FloatingHUD(controller)
+        self.stream_popout = StreamPopoutWindow(controller)
 
         # Background AI workers
         self.camera_worker: CameraWorker | None = None
@@ -92,6 +94,8 @@ class MainWindow(QMainWindow):
         controller.draw_mode_changed.connect(self._on_draw_mode_changed)
         controller.invisibility_changed.connect(self._on_invisibility_changed)
         controller.background_capture_requested.connect(self._on_bg_capture_requested)
+        controller.virtual_cam_requested.connect(self._on_virtual_cam_requested)
+        controller.stream_popout_requested.connect(self._open_stream_popout)
 
         self._setup_demo_shortcuts()
         self._select_page(0)
@@ -365,8 +369,10 @@ class MainWindow(QMainWindow):
             parent=self,
         )
         self.camera_worker.frame_ready.connect(self.dashboard_view.camera_card.on_frame_ready)
+        self.camera_worker.frame_ready.connect(lambda img, _fps, _res: self.stream_popout.set_frame(img))
         self.camera_worker.hand_updated.connect(self.controller.handle_hand_tracking)
         self.camera_worker.invisibility_updated.connect(self.controller.handle_invisibility_status)
+        self.camera_worker.virtual_cam_status.connect(self.controller.handle_virtual_cam_status)
         self.camera_worker.status_changed.connect(self.controller.update_camera_status)
         self.camera_worker.set_invisible(self.controller.invisible)
         self.camera_worker.start()
@@ -395,6 +401,15 @@ class MainWindow(QMainWindow):
     def _on_bg_capture_requested(self, countdown_s: float) -> None:
         if self.camera_worker is not None:
             self.camera_worker.request_background_capture(countdown_s)
+
+    def _on_virtual_cam_requested(self, enabled: bool) -> None:
+        if self.camera_worker is not None:
+            self.camera_worker.set_virtual_cam_enabled(enabled)
+
+    def _open_stream_popout(self) -> None:
+        self.stream_popout.show()
+        self.stream_popout.raise_()
+        self.stream_popout.activateWindow()
 
     def _on_gesture_enabled_changed(self, enabled: bool) -> None:
         if self.camera_worker is not None:
@@ -479,4 +494,5 @@ class MainWindow(QMainWindow):
         self._stop_voice()
         self.controller.shutdown()
         self.floating_hud.close()
+        self.stream_popout.close()
         event.accept()

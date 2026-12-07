@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QMessageBox,
     QPushButton,
     QSizePolicy,
     QVBoxLayout,
@@ -19,6 +20,7 @@ from PySide6.QtWidgets import (
 
 from gesturevoice.services.gesture_engine import HAND_CONNECTIONS, HandTrackingResult
 from gesturevoice.services.invisibility_engine import InvisibilityStatus
+from gesturevoice.services.virtual_camera import is_obs_virtualcam_installed
 from gesturevoice.state import AppController
 from gesturevoice.theme import COLORS
 
@@ -674,9 +676,38 @@ class CameraViewCard(QFrame):
         self.canvas = _VideoCanvas(controller, self)
         layout.addWidget(self.canvas, 1)
 
+        # Discord / Zoom / OBS Output Footer Bar
+        stream_bar = QHBoxLayout()
+        stream_bar.setSpacing(8)
+        self.stream_status_lbl = QLabel("Discord / Zoom / Meet Output: Ready")
+        self.stream_status_lbl.setObjectName("MutedLabel")
+        self.stream_status_lbl.setMinimumWidth(0)
+        self.stream_status_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+
+        self.popout_btn = QPushButton("Stream Pop-Out")
+        self.popout_btn.setStyleSheet(btn_pad)
+        self.popout_btn.setToolTip(
+            "Opens a clean HUD-free video window (no skeleton/text) ready for Discord Screen Share or OBS Window Capture."
+        )
+        self.popout_btn.clicked.connect(controller.open_stream_popout)
+
+        self.vcam_btn = QPushButton("Virtual Cam: Off")
+        self.vcam_btn.setStyleSheet(btn_pad)
+        self.vcam_btn.setCheckable(True)
+        self.vcam_btn.setToolTip(
+            "Streams your clean live/invisible feed directly into 'OBS Virtual Camera' for Discord, Zoom, Meet & Teams."
+        )
+        self.vcam_btn.clicked.connect(self._on_vcam_clicked)
+
+        stream_bar.addWidget(self.stream_status_lbl, 1)
+        stream_bar.addWidget(self.popout_btn)
+        stream_bar.addWidget(self.vcam_btn)
+        layout.addLayout(stream_bar)
+
         # Connect controller signals
         controller.hand_tracked.connect(self.canvas.set_hand_result)
         controller.invisibility_status_changed.connect(self._on_invisibility_status)
+        controller.virtual_cam_status_changed.connect(self._on_virtual_cam_status)
         controller.gesture_detected.connect(self.canvas.show_gesture_effect)
         controller.gesture_paused_changed.connect(self._sync_pause_button)
         controller.camera_enabled_changed.connect(self._sync_camera_button)
@@ -712,6 +743,53 @@ class CameraViewCard(QFrame):
 
     def _on_camera_clicked(self, checked: bool) -> None:
         self.controller.set_camera_enabled(checked)
+
+    def _on_vcam_clicked(self, checked: bool) -> None:
+        if checked and not is_obs_virtualcam_installed():
+            box = QMessageBox(self)
+            box.setWindowTitle("OBS Virtual Camera Driver Required")
+            box.setText(
+                "To appear as a selectable webcam ('OBS Virtual Camera') inside Discord, Zoom, or Google Meet, "
+                "install free OBS Studio once from obsproject.com (you do not need to keep OBS running).\n\n"
+                "You can still start the Virtual Cam buffer now, OR open 'Stream Pop-Out' immediately for Discord Screen Share."
+            )
+            btn_popout = box.addButton("Open Stream Pop-Out", QMessageBox.ButtonRole.AcceptRole)
+            btn_download = box.addButton("Open obsproject.com", QMessageBox.ButtonRole.ActionRole)
+            btn_start = box.addButton("Start Buffer Anyway", QMessageBox.ButtonRole.YesRole)
+            box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked == btn_popout:
+                self.vcam_btn.setChecked(False)
+                self.controller.open_stream_popout()
+                return
+            if clicked == btn_download:
+                self.vcam_btn.setChecked(False)
+                import webbrowser
+
+                webbrowser.open("https://obsproject.com/download")
+                return
+            if clicked != btn_start:
+                self.vcam_btn.setChecked(False)
+                return
+        self.controller.set_virtual_cam_enabled(checked)
+
+    def _on_virtual_cam_status(self, active: bool, message: str) -> None:
+        self.vcam_btn.blockSignals(True)
+        self.vcam_btn.setChecked(active)
+        self.vcam_btn.setText("Virtual Cam: LIVE" if active else "Virtual Cam: Off")
+        self.vcam_btn.setObjectName("FusionButton" if active else "")
+        self.vcam_btn.style().unpolish(self.vcam_btn)
+        self.vcam_btn.style().polish(self.vcam_btn)
+        self.vcam_btn.blockSignals(False)
+        self.stream_status_lbl.setText(
+            f"● {message}" if active else "Discord / Zoom / Meet Output: Ready"
+        )
+        self.stream_status_lbl.setStyleSheet(
+            f"color: {COLORS['accent_fusion']}; font-size: 12px; font-weight: 600;"
+            if active
+            else f"color: {COLORS['text_secondary']}; font-size: 12px;"
+        )
 
     def _sync_pause_button(self, paused: bool) -> None:
         self.pause_btn.setText("Resume" if paused else "Pause")
