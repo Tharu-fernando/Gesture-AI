@@ -139,6 +139,16 @@ class MappingsView(QWidget):
         f_layout.addWidget(self.filter_combo)
         layout.addWidget(filter_card)
 
+        # Compact feedback bar so Quick Test results & Preview/Mute notices are immediately visible
+        self.test_feedback_lbl = QLabel("")
+        self.test_feedback_lbl.setWordWrap(True)
+        self.test_feedback_lbl.setVisible(False)
+        self.test_feedback_lbl.setStyleSheet(
+            f"background-color: {COLORS['bg_surface']}; border: 1px solid {COLORS['border']}; "
+            f"border-radius: 8px; padding: 8px 12px; font-size: 12px; color: {COLORS['text_primary']};"
+        )
+        layout.addWidget(self.test_feedback_lbl)
+
         # Mappings table
         self.table = QTableWidget(0, 6)
         self.table.setHorizontalHeaderLabels(
@@ -153,14 +163,14 @@ class MappingsView(QWidget):
         hdr = self.table.horizontalHeader()
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
-        self.table.setColumnWidth(2, 230)
         layout.addWidget(self.table, 1)
 
         controller.mappings_changed.connect(self.refresh_table)
+        controller.voice_command_detected.connect(self._on_voice_feedback)
         self.refresh_table()
 
     def refresh_table(self) -> None:
@@ -242,17 +252,68 @@ class MappingsView(QWidget):
         "v_edit_cmds": "Undo",
         "v_ask_ai": "Tell me today's weather using ChatGPT",
         "v_open_app": "Open Calculator",
-        "v_catch_all": "Today's weather",
+        "v_youtube_smart": "Search videos on YouTube about Python tutorial",
+        "v_system_smart": "Volume up",
+        "v_smart_qa": "What time is it",
+        "v_catch_all": "latest space exploration news",
     }
 
+    def _show_feedback(self, message: str, accent: str) -> None:
+        self.test_feedback_lbl.setText(message)
+        self.test_feedback_lbl.setStyleSheet(
+            f"background-color: {COLORS['bg_surface']}; border: 1px solid {accent}; "
+            f"border-radius: 8px; padding: 8px 12px; font-size: 12px; color: {COLORS['text_primary']};"
+        )
+        self.test_feedback_lbl.setVisible(True)
+
+    def _on_voice_feedback(self, transcript: str, action: str, _confidence: float) -> None:
+        self._feedback_updated = True
+        if not self.controller.os_control_enabled and action.startswith("[Preview]"):
+            self._show_feedback(
+                f'Voice "{transcript}" → {action}  (OS Control is in PREVIEW mode — click "OS Control: PREVIEW" in the top bar to switch to LIVE.)',
+                COLORS["accent_warning"],
+            )
+        else:
+            self._show_feedback(f'Voice "{transcript}" → {action}', COLORS["accent_fusion"])
+
     def _test_mapping(self, mapping: CommandMapping) -> None:
+        if not mapping.enabled:
+            self._show_feedback(
+                f'"{mapping.trigger}" is turned OFF — toggle it ON in the left column first.',
+                COLORS["accent_warning"],
+            )
+            return
+
         if mapping.modality == "gesture":
-            self.controller.trigger_gesture(mapping.id, 0.96)
-        elif mapping.id in self._INTENT_TEST_PHRASES:
-            self.controller.trigger_voice_command(self._INTENT_TEST_PHRASES[mapping.id], 0.95)
+            # Safety: UI Test buttons must NEVER send real OS mouse clicks or scrolls (prevents self-click loops).
+            self.controller.trigger_gesture(mapping.id, 0.96, simulate_only=True)
+            self._show_feedback(
+                f'Simulated gesture "{mapping.trigger}" → {mapping.action} (safe UI preview; use your hand on camera for live OS mouse control).',
+                COLORS["accent_vision"],
+            )
+            return
+
+        if not self.controller.voice_enabled:
+            self._show_feedback(
+                'Voice is turned OFF (muted) — click "Voice: OFF" in the top bar to enable voice actions.',
+                COLORS["accent_warning"],
+            )
+            return
+
+        if mapping.id in self._INTENT_TEST_PHRASES:
+            phrase = self._INTENT_TEST_PHRASES[mapping.id]
         else:
             phrase = mapping.trigger.replace("Say ", "").replace("say ", "").strip('"').strip("'")
-            self.controller.trigger_voice_command(phrase, 0.95)
+        self._feedback_updated = False
+        self.controller.trigger_voice_command(phrase, 0.95)
+        if not self._feedback_updated:
+            if not self.controller.os_control_enabled:
+                self._show_feedback(
+                    f'Tested "{phrase}" in PREVIEW mode — click "OS Control: PREVIEW" in the top bar to switch to LIVE so it executes on Windows.',
+                    COLORS["accent_warning"],
+                )
+            else:
+                self._show_feedback(f'Triggered voice "{phrase}"', COLORS["accent_fusion"])
 
     def _open_add_dialog(self) -> None:
         dlg = _AddMappingDialog(self)

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import ast
 import json
+import logging
 import math
 import operator
 import re
@@ -29,6 +30,8 @@ from datetime import datetime
 from typing import Literal
 
 import certifi
+
+logger = logging.getLogger(__name__)
 
 _SSL_CTX = ssl.create_default_context(cafile=certifi.where())
 _BROWSER_HEADERS = {
@@ -123,7 +126,8 @@ def resolve_youtube_target(
             html = resp.read().decode("utf-8", errors="ignore")
         m = re.search(r"var ytInitialData = (\{.+?\});</script>", html)
         raw_json = m.group(1) if m else ""
-    except Exception:
+    except Exception as exc:
+        logger.warning("YouTube smart resolution failed; falling back to search URL: %s", exc)
         raw_json = ""
 
     if raw_json:
@@ -206,7 +210,8 @@ def _safe_eval_expr(expr: str) -> float | None:
 
     try:
         return float(_eval(node))
-    except Exception:
+    except Exception as exc:
+        logger.warning("Math expression evaluation failed: %s", exc)
         return None
 
 
@@ -272,7 +277,8 @@ def _try_weather_answer(question: str, default_city: str = "") -> str | None:
         humidity = curr.get("humidity", "")
         hum_part = f" with {humidity} percent humidity" if humidity else ""
         return f"In {area}, it is currently {temp_c} degrees Celsius and {desc}, feeling like {feels_c} degrees{hum_part}."
-    except Exception:
+    except Exception as exc:
+        logger.warning("Weather lookup failed: %s", exc)
         return None
 
 
@@ -324,8 +330,8 @@ def _try_wikipedia_answer(question: str) -> str | None:
         extract = str(summary.get("extract", "")).strip()
         if extract and "may refer to:" not in extract.lower():
             return _clean_spoken_sentences(extract, max_sentences=2)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Wikipedia Q&A lookup failed: %s", exc)
     return None
 
 
@@ -339,8 +345,8 @@ def _try_ddg_answer(question: str) -> str | None:
             val = str(data.get(field, "")).strip()
             if val:
                 return _clean_spoken_sentences(val, max_sentences=2)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("DuckDuckGo Q&A lookup failed: %s", exc)
     return None
 
 
@@ -442,7 +448,8 @@ def plan_with_deepseek(transcript: str, api_key: str, city: str = "") -> Assista
             query=str(data.get("query", "")).strip(),
             spoken_reply=_speech_text(str(data.get("spoken_reply", ""))),
         )
-    except Exception:
+    except Exception as exc:
+        logger.warning("DeepSeek action planning failed: %s", exc)
         return None
 
 
@@ -451,7 +458,8 @@ def plan_with_claude(transcript: str, api_key: str, city: str = "") -> Assistant
     try:
         import anthropic
         from gesturevoice.services.ai_answer import MODEL, _speech_text
-    except Exception:
+    except Exception as exc:
+        logger.warning("Anthropic client unavailable for action planning: %s", exc)
         return None
 
     try:
@@ -460,14 +468,11 @@ def plan_with_claude(transcript: str, api_key: str, city: str = "") -> Assistant
         ctx = f"Current local time: {now:%A %d %B %Y, %H:%M}."
         if city.strip():
             ctx += f" User city: {city.strip()}."
-        resp = client.beta.messages.create(
+        resp = client.messages.create(
             model=MODEL,
             max_tokens=450,
             system=_PLANNER_PROMPT,
-            output_config={"effort": "low"},
             messages=[{"role": "user", "content": f"{ctx}\nUser said: {transcript}"}],
-            betas=["server-side-fallback-2026-07-01"],
-            fallbacks="default",
         )
         raw = "".join(b.text for b in resp.content if getattr(b, "type", "") == "text").strip()
         m = re.search(r"\{.*\}", raw, flags=re.S)
@@ -480,7 +485,8 @@ def plan_with_claude(transcript: str, api_key: str, city: str = "") -> Assistant
             query=str(data.get("query", "")).strip(),
             spoken_reply=_speech_text(str(data.get("spoken_reply", ""))),
         )
-    except Exception:
+    except Exception as exc:
+        logger.warning("Claude action planning failed: %s", exc)
         return None
 
 

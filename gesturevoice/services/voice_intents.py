@@ -214,10 +214,17 @@ SYSTEM_COMMANDS: dict[str, tuple[str, str]] = {
     "lock my computer": ("lock_screen", "Locked the screen"),
     "lock pc": ("lock_screen", "Locked the screen"),
     "capture background": ("capture_bg", "Starting 3 second empty room background capture"),
+    "capture the background": ("capture_bg", "Starting 3 second empty room background capture"),
     "capture empty background": ("capture_bg", "Starting 3 second empty room background capture"),
+    "capture room background": ("capture_bg", "Starting 3 second empty room background capture"),
     "invisible mode": ("toggle_invisible", "Toggled invisibility mode"),
+    "turn on invisible mode": ("invisible_on", "Activating invisibility cloak"),
+    "enable invisible mode": ("invisible_on", "Activating invisibility cloak"),
     "make me invisible": ("invisible_on", "Activating invisibility cloak"),
     "disappear": ("invisible_on", "Activating invisibility cloak"),
+    "turn off invisible mode": ("invisible_off", "Deactivating invisibility cloak"),
+    "disable invisible mode": ("invisible_off", "Deactivating invisibility cloak"),
+    "exit invisible mode": ("invisible_off", "Deactivating invisibility cloak"),
     "become visible": ("invisible_off", "Deactivating invisibility cloak"),
     "reappear": ("invisible_off", "Deactivating invisibility cloak"),
     "start virtual camera": ("vcam_on", "Starting Virtual Camera for Discord and video calls"),
@@ -227,6 +234,28 @@ SYSTEM_COMMANDS: dict[str, tuple[str, str]] = {
     "open stream window": ("open_stream", "Opened clean Stream Pop-Out window"),
     "stream pop out": ("open_stream", "Opened clean Stream Pop-Out window"),
     "pop out stream": ("open_stream", "Opened clean Stream Pop-Out window"),
+    "blur background": ("bg_blur_medium", "Enabled medium AI background blur"),
+    "background blur": ("bg_blur_medium", "Enabled medium AI background blur"),
+    "low blur": ("bg_blur_low", "Enabled low AI background blur"),
+    "medium blur": ("bg_blur_medium", "Enabled medium AI background blur"),
+    "strong blur": ("bg_blur_strong", "Enabled strong AI background blur"),
+    "remove background": ("bg_remove", "Enabled AI background removal"),
+    "reset background": ("bg_reset", "Reset to original camera background"),
+    "original background": ("bg_reset", "Reset to original camera background"),
+    "clear background": ("bg_reset", "Reset to original camera background"),
+    "pause background video": ("bg_video_pause", "Paused background video"),
+    "resume background video": ("bg_video_resume", "Resumed background video"),
+    "enable auto framing": ("af_enable", "Enabled AI Auto Framing"),
+    "turn on auto framing": ("af_enable", "Enabled AI Auto Framing"),
+    "disable auto framing": ("af_disable", "Disabled AI Auto Framing"),
+    "turn off auto framing": ("af_disable", "Disabled AI Auto Framing"),
+    "enable face centering": ("af_center_on", "Enabled Face Centering"),
+    "disable face centering": ("af_center_off", "Disabled Face Centering"),
+    "enable group mode": ("af_mode_group", "Switched Auto Framing to Group Mode"),
+    "enable single person mode": ("af_mode_single", "Switched Auto Framing to Single Person Mode"),
+    "enable smart auto mode": ("af_mode_smart", "Switched Auto Framing to Smart Auto Mode"),
+    "enable noise suppression": ("audio_enh_on", "Enabled microphone noise suppression"),
+    "disable noise suppression": ("audio_enh_off", "Disabled microphone noise suppression"),
 }
 
 USER_FOLDERS: dict[str, str] = {
@@ -491,11 +520,21 @@ def parse_voice_intent(
 
 
 def grammar_phrases(include_sites: bool = True, include_browser: bool = True, include_edit: bool = True) -> list[str]:
-    """Fixed multi-word phrases for the offline Windows SAPI grammar."""
+    """Fixed multi-word command phrases for voice intent matching."""
     phrases: list[str] = [
         "Volume up", "Volume down", "Mute audio", "Pause music", "Next song", "Previous song",
         "Minimize window", "Maximize window", "Close window", "Switch window", "Show desktop",
         "Open downloads", "Open documents", "Open pictures", "What time is it", "Today's date",
+        "Capture background", "Capture empty background",
+        "Invisible mode", "Make me invisible", "Become visible",
+        "Start virtual camera", "Stop virtual camera", "Open stream window", "Stream pop out",
+        "Blur background", "Low blur", "Medium blur", "Strong blur",
+        "Remove background", "Reset background", "Original background",
+        "Pause background video", "Resume background video",
+        "Enable Auto Framing", "Disable Auto Framing",
+        "Enable Face Centering", "Disable Face Centering",
+        "Enable Group Mode", "Enable Single Person Mode", "Enable Smart Auto Mode",
+        "Enable Noise Suppression", "Disable Noise Suppression",
     ]
     if include_sites:
         for name in SITE_GRAMMAR_NAMES:

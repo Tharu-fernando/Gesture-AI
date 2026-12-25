@@ -7,6 +7,12 @@ from datetime import datetime
 from typing import Literal
 
 Modality = Literal["gesture", "voice", "fusion", "system"]
+VoiceActivationMode = Literal["push_to_talk", "wake_word", "always_listening"]
+VALID_VOICE_ACTIVATION_MODES: tuple[str, ...] = ("push_to_talk", "wake_word", "always_listening")
+VoiceEngineMode = Literal["offline_private", "offline_then_online_backup"]
+VALID_VOICE_ENGINE_MODES: tuple[str, ...] = ("offline_private", "offline_then_online_backup")
+DEFAULT_PTT_HOTKEY: str = "Ctrl+Alt+Space"
+DEFAULT_STOP_HOTKEY: str = "Ctrl+Alt+X"
 
 
 @dataclass
@@ -63,10 +69,23 @@ class AppSettings:
     show_overlay_hud: bool = True
     gesture_sensitivity: int = 75          # 1-100
     cursor_smoothing: int = 60             # 1-100
+    cursor_speed: int = 65                 # 10-100 (touchpad-style cursor speed & acceleration)
+    cursor_precision: int = 60             # 10-100 (micro-movement steadiness & standstill stability)
+    pinch_sensitivity: int = 65            # 10-100 (pinch click/drag/right-click sensitivity)
+    scroll_speed: int = 60                 # 10-100 (two-finger scroll velocity)
     mediapipe_model_path: str = ""
     voice_language: str = "English (US)"
-    voice_engine_mode: str = "Auto (Google + Offline SAPI)"
-    wake_word_enabled: bool = False
+    voice_engine_mode: VoiceEngineMode = "offline_private"       # Offline-first private default!
+    online_backup_consented: bool = False                        # Must explicitly consent before any online backup
+    online_backup_provider: str = "OpenAI Whisper API"           # Official API using user's own CredMan key
+    offline_migration_notice_shown: bool = False                 # One-time notice after migrating off Google-first
+    voice_activation_mode: VoiceActivationMode = "push_to_talk"  # Privacy-first default!
+    ptt_hotkey: str = DEFAULT_PTT_HOTKEY
+    stop_hotkey: str = DEFAULT_STOP_HOTKEY             # Global emergency stop hotkey (safe across all apps)
+    hud_pos_x: int = -1                                # Saved Mini HUD X position (-1 = default top-right)
+    hud_pos_y: int = -1                                # Saved Mini HUD Y position (-1 = default top-right)
+    hud_expanded: bool = False                         # Compact pill by default with expand option
+    wake_word_enabled: bool = False        # Legacy mirror of (voice_activation_mode == "wake_word")
     wake_word: str = "Hey GestureVoice"
     voice_confidence_threshold: int = 70   # 1-100
     fusion_mode: str = "Simultaneous (Camera + Voice)"
@@ -82,6 +101,32 @@ class AppSettings:
     ai_city: str = ""                                  # optional, improves weather / local answers
     speech_rate: int = 0                               # -10 (slow) .. 10 (fast) Windows voice speed
     speak_confirmations: bool = True                   # speak back what the assistant did after voice commands
+    audio_enhancement_enabled: bool = True             # Master internal audio enhancement (Voice Commands/STT)
+    audio_noise_suppression: bool = True               # Background noise removal & mic noise suppression
+    audio_keyboard_reduction: bool = True              # Mechanical keyboard transient suppression + VAD guard
+    audio_voice_clarity: bool = True                   # High-pass + speech presence EQ + soft limiter
+    mic_device_name: str = ""                          # Empty = Auto (best WASAPI physical mic)
+    virtual_mic_enabled: bool = False                  # Independent external Virtual Microphone output toggle
+    virtual_audio_output_device: str = ""              # Virtual playback endpoint (e.g. VB-CABLE 'CABLE Input')
+    # Persisted AI Background Studio & Natural Match settings (restored across camera & app restarts)
+    bg_mode: str = "none"                              # "none" | "blur" | "image" | "video" | "remove"
+    bg_blur_strength: str = "medium"                   # "low" | "medium" | "strong"
+    bg_source_path: str = ""                           # Saved image/video background path
+    bg_remove_r: int = 11                              # Fallback RGB for Remove BG mode
+    bg_remove_g: int = 17
+    bg_remove_b: int = 32
+    bg_natural_match: bool = True                      # "Natural Match" switch (ON by default)
+    bg_natural_match_strength: int = 65                # 0-100 Natural Match strength
+    bg_match_soften: bool = True                       # Advanced: subtle BG micro-softening
+    bg_match_noise: bool = True                        # Advanced: camera noise matching
+    bg_edge_refine: bool = True                        # Advanced: full-res guided edge refinement
+    bg_decontaminate: bool = True                      # Advanced: edge colour spill removal
+    bg_auto_quality: bool = True                       # Advanced: auto lower quality on slow PC
+    # Persisted AI Auto Framing settings (strictly OFF by default; restored on restart)
+    af_enabled: bool = False
+    af_mode: str = "manual"                            # "manual" | "smart" | "single" | "group"
+    af_face_centering: bool = True
+    af_max_zoom: float = 1.6
 
 
 def default_mappings() -> list[CommandMapping]:
@@ -111,9 +156,29 @@ def default_mappings() -> list[CommandMapping]:
         CommandMapping(
             id="g_double_click",
             modality="gesture",
-            trigger="Thumb + Middle Pinch",
+            trigger="Quick Double-Pinch",
             action="Double-click (Open folder / app)",
-            description="Pinch thumb and middle finger together to immediately double-click and open Desktop or Explorer folders.",
+            description="Pinch thumb and index finger twice quickly to double-click and open Desktop or Explorer folders.",
+            category="Cursor",
+            enabled=True,
+            hotkey_hint="",
+        ),
+        CommandMapping(
+            id="g_right_click",
+            modality="gesture",
+            trigger="Thumb + Middle Pinch",
+            action="Right-click (Context menu)",
+            description="Pinch thumb and middle finger together for an instant right-click context menu.",
+            category="Cursor",
+            enabled=True,
+            hotkey_hint="",
+        ),
+        CommandMapping(
+            id="g_pinch_drag",
+            modality="gesture",
+            trigger="Pinch, Hold & Move",
+            action="Drag and drop",
+            description="Pinch thumb and index finger, hold while moving your hand to drag, and release to drop.",
             category="Cursor",
             enabled=True,
             hotkey_hint="",

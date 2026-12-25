@@ -18,11 +18,17 @@ from pathlib import Path
 
 import certifi
 
-MODEL = "claude-opus-5-5"
+from gesturevoice.services.credential_store import delete_secret, load_secret, save_secret
+
+MODEL = "claude-sonnet-4-5-20250929"
 DEEPSEEK_MODEL = "deepseek-chat"
 DEEPSEEK_API_URL = "https://api.deepseek.com/chat/completions"
 
+ANTHROPIC_CRED_TARGET = "GestureVoice/AnthropicAPIKey"
+DEEPSEEK_CRED_TARGET = "GestureVoice/DeepSeekAPIKey"
+
 _SSL_CTX = ssl.create_default_context(cafile=certifi.where())
+# Legacy plain-text path (read-only migration & scrub only; new keys NEVER written here)
 _CONFIG_PATH = Path(os.environ.get("APPDATA", str(Path.home()))) / "GestureVoice" / "ai_config.json"
 
 _SYSTEM_PROMPT = (
@@ -46,25 +52,49 @@ def _read_config() -> dict:
         return {}
 
 
-def _write_config_field(field: str, value: str) -> None:
-    _CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+def _scrub_legacy_config_field(field: str) -> None:
+    """Remove any legacy plain-text API key from ai_config.json (delete file if empty)."""
+    if not _CONFIG_PATH.is_file():
+        return
     data = _read_config()
-    if value:
-        data[field] = value
-    else:
-        data.pop(field, None)
-    _CONFIG_PATH.write_text(json.dumps(data), encoding="utf-8")
+    if field not in data:
+        return
+    data.pop(field, None)
+    try:
+        if data:
+            _CONFIG_PATH.write_text(json.dumps(data), encoding="utf-8")
+        else:
+            _CONFIG_PATH.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _load_or_migrate_key(cred_target: str, legacy_field: str) -> str:
+    secret = load_secret(cred_target)
+    if secret:
+        return secret
+    legacy = str(_read_config().get(legacy_field, "")).strip()
+    if legacy:
+        if save_secret(cred_target, legacy):
+            _scrub_legacy_config_field(legacy_field)
+        return legacy
+    return ""
 
 
 # --- Anthropic Key Helpers ---
 
 def load_saved_key() -> str:
-    return str(_read_config().get("anthropic_api_key", ""))
+    return _load_or_migrate_key(ANTHROPIC_CRED_TARGET, "anthropic_api_key")
 
 
 def save_key(key: str) -> None:
-    """Store Anthropic key in the user's AppData folder (never inside the git repo)."""
-    _write_config_field("anthropic_api_key", key.strip())
+    """Store Anthropic key securely in Windows Credential Manager (never plain text)."""
+    cleaned = key.strip()
+    if cleaned:
+        save_secret(ANTHROPIC_CRED_TARGET, cleaned)
+    else:
+        delete_secret(ANTHROPIC_CRED_TARGET)
+    _scrub_legacy_config_field("anthropic_api_key")
 
 
 def has_credentials(saved_key: str = "") -> bool:
@@ -74,12 +104,17 @@ def has_credentials(saved_key: str = "") -> bool:
 # --- DeepSeek Key Helpers ---
 
 def load_saved_deepseek_key() -> str:
-    return str(_read_config().get("deepseek_api_key", ""))
+    return _load_or_migrate_key(DEEPSEEK_CRED_TARGET, "deepseek_api_key")
 
 
 def save_deepseek_key(key: str) -> None:
-    """Store DeepSeek key in the user's AppData folder (never inside the git repo)."""
-    _write_config_field("deepseek_api_key", key.strip())
+    """Store DeepSeek key securely in Windows Credential Manager (never plain text)."""
+    cleaned = key.strip()
+    if cleaned:
+        save_secret(DEEPSEEK_CRED_TARGET, cleaned)
+    else:
+        delete_secret(DEEPSEEK_CRED_TARGET)
+    _scrub_legacy_config_field("deepseek_api_key")
 
 
 def resolve_deepseek_key(saved_key: str = "") -> str:
@@ -195,26 +230,13 @@ def ask_claude(question: str, api_key: str = "", city: str = "") -> str:
         context += f" The user is in {city.strip()}."
     messages: list[dict] = [{"role": "user", "content": f"{context}\n\nQuestion: {question}"}]
 
-    web_search: dict = {"type": "web_search_20260209", "name": "web_search", "max_uses": 3}
-    if city.strip():
-        web_search["user_location"] = {"type": "approximate", "city": city.strip()}
-
     try:
-        response = None
-        for _ in range(4):
-            response = client.beta.messages.create(
-                model=MODEL,
-                max_tokens=16000,
-                system=_SYSTEM_PROMPT,
-                output_config={"effort": "low"},
-                tools=[web_search],
-                messages=messages,
-                betas=["server-side-fallback-2026-07-01"],
-                fallbacks="default",
-            )
-            if response.stop_reason != "pause_turn":
-                break
-            messages = messages[:1] + [{"role": "assistant", "content": response.content}]
+        response = client.messages.create(
+            model=MODEL,
+            max_tokens=512,
+            system=_SYSTEM_PROMPT,
+            messages=messages,
+        )
     except anthropic.AuthenticationError as exc:
         raise AIAnswerError("Your Anthropic API key was rejected. Please check it in Settings.") from exc
     except anthropic.PermissionDeniedError as exc:
