@@ -2207,7 +2207,8 @@ class AppController(QObject):
                 ok = True
             except AIAnswerError as exc:
                 answer, ok = str(exc), False
-            except Exception:
+            except Exception as exc:
+                logger.warning("Unexpected AI Q&A error: %s", exc)
                 answer, ok = "Sorry, something went wrong while getting the answer.", False
             self.ai_answer_ready.emit(request_id, question, answer, ok)
 

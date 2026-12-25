@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import logging
 import math
 import os
 import re
@@ -16,6 +17,8 @@ from datetime import datetime
 from pathlib import Path
 
 from PIL import ImageGrab
+
+logger = logging.getLogger(__name__)
 
 # User-facing message when Windows UIPI blocks simulated input to an elevated app
 UIPI_BLOCKED_MESSAGE = "Windows does not allow control of this app"
@@ -725,7 +728,8 @@ class SystemExecutor:
             return False
         try:
             title, exe = _foreground_window_info()
-        except Exception:
+        except Exception as exc:
+            logger.warning("Foreground window lookup failed in is_paint_foreground: %s", exc)
             return False
         return exe == "mspaint.exe" or title.endswith("- Paint") or title == "Paint"
 
@@ -999,7 +1003,8 @@ class SystemExecutor:
 
             pyperclip.copy(clean)
             pyautogui.hotkey("ctrl", "v", _pause=False)
-        except Exception:
+        except Exception as exc:
+            logger.warning("Clipboard paste failed; falling back to direct typing: %s", exc)
             pyautogui.write(clean, interval=0.015)
         return f'Typed "{clean}"'
 
@@ -1098,7 +1103,8 @@ class SystemExecutor:
             img = Image.frombuffer("RGB", (width, height), buf.raw, "raw", "BGRX", 0, 1)
             img.save(str(out_path), "PNG")
             return True
-        except Exception:
+        except Exception as exc:
+            logger.warning("Win32 screen capture failed: %s", exc)
             return False
         finally:
             gdi32.SelectObject(hdc_mem, old)

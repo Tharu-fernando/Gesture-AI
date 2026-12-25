@@ -148,7 +148,8 @@ def _select_best_input_device(sd, preferred_name: str = "") -> tuple[int | None,
     try:
         hostapis = sd.query_hostapis()
         devices = sd.query_devices()
-    except Exception:
+    except Exception as exc:
+        logger.warning("Audio input device enumeration failed: %s", exc)
         return None, "No Microphone", 16000, ""
 
     def _api_priority(api_name: str) -> int:
@@ -207,7 +208,8 @@ def _select_best_input_device(sd, preferred_name: str = "") -> tuple[int | None,
         idx = int(dev_info["index"])
         sr = int(dev_info.get("default_samplerate", 16000))
         return idx, str(dev_info.get("name", "Default Microphone")), sr, "Default"
-    except Exception:
+    except Exception as exc:
+        logger.warning("Default microphone lookup failed: %s", exc)
         return None, "No Microphone", 16000, ""
 
 

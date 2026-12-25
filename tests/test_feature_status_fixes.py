@@ -277,6 +277,91 @@ class TestFeatureStatusFixes(unittest.TestCase):
                     dev.close()
                     ctrl.shutdown()
 
+    def test_07_medium_silent_except_handlers_log_real_errors(self) -> None:
+        """Medium Risk #8 & F095: key runtime except-Exception handlers must log real errors instead of hiding them."""
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from gesturevoice.services import smart_assistant, system_executor, virtual_microphone, voice_worker
+
+        # 1. voice_worker._select_best_input_device logs microphone enumeration failures
+        bad_sd = SimpleNamespace(
+            query_hostapis=lambda: (_ for _ in ()).throw(RuntimeError("portaudio init failed")),
+            query_devices=lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("portaudio init failed")),
+        )
+        with self.assertLogs("gesturevoice.services.voice_worker", level="WARNING") as cm_vw:
+            res = voice_worker._select_best_input_device(bad_sd)
+        self.assertIsNone(res[0])
+        self.assertTrue(any("portaudio init failed" in m for m in cm_vw.output))
+
+        # 2. virtual_microphone device listing logs sounddevice errors
+        with patch.dict("sys.modules", {"sounddevice": bad_sd}):
+            with self.assertLogs("gesturevoice.services.virtual_microphone", level="WARNING") as cm_vm:
+                self.assertEqual(virtual_microphone.list_physical_microphones(), [])
+                self.assertEqual(virtual_microphone.list_virtual_audio_outputs(), [])
+        self.assertGreaterEqual(len(cm_vm.output), 2)
+
+        # 3. smart_assistant logs network/API errors instead of swallowing them silently
+        with patch.object(
+            smart_assistant.urllib.request,
+            "urlopen",
+            side_effect=OSError("simulated network unreachable"),
+        ):
+            with self.assertLogs("gesturevoice.services.smart_assistant", level="WARNING") as cm_sa:
+                smart_assistant.resolve_youtube_target("brocode", mode="channel")
+                smart_assistant._try_weather_answer("what is the weather in Tokyo")
+                smart_assistant._try_wikipedia_answer("who is Alan Turing")
+                smart_assistant._try_ddg_answer("who is Alan Turing")
+                smart_assistant.plan_with_deepseek("hello", api_key="sk-test")
+        self.assertGreaterEqual(len(cm_sa.output), 5)
+
+        # 4. smart_assistant.plan_with_claude uses standard messages.create (not invalid beta) and logs errors
+        created_calls: list[dict] = []
+
+        class _FakeMessages:
+            def create(self, **kwargs):
+                created_calls.append(kwargs)
+                raise RuntimeError("claude simulated outage")
+
+        class _FakeAnthropicClient:
+            def __init__(self, **_kwargs):
+                self.messages = _FakeMessages()
+
+        fake_anthropic = SimpleNamespace(Anthropic=_FakeAnthropicClient)
+        with patch.dict("sys.modules", {"anthropic": fake_anthropic}):
+            with self.assertLogs("gesturevoice.services.smart_assistant", level="WARNING") as cm_cl:
+                plan = smart_assistant.plan_with_claude("open notepad", api_key="sk-ant-test")
+        self.assertIsNone(plan)
+        self.assertEqual(len(created_calls), 1, "plan_with_claude must call standard client.messages.create")
+        self.assertTrue(any("claude simulated outage" in m for m in cm_cl.output))
+
+        # 5. system_executor logs Paint foreground & clipboard fallback failures
+        ex = system_executor.SystemExecutor(mouse_backend=_MockMouseBackend())
+        ex._is_windows = True
+        with patch.object(system_executor, "_foreground_window_info", side_effect=RuntimeError("win32 enum error")):
+            with self.assertLogs("gesturevoice.services.system_executor", level="WARNING") as cm_ex1:
+                self.assertFalse(ex.is_paint_foreground())
+        self.assertTrue(any("win32 enum error" in m for m in cm_ex1.output))
+
+        # 6. state._ask_ai_async logs unexpected Q&A crashes
+        with tempfile.TemporaryDirectory() as td:
+            ctrl = AppController(settings_path=Path(td) / "settings.json")
+            done = []
+            ctrl.ai_answer_ready.connect(lambda *args: done.append(args))
+            try:
+                with patch("gesturevoice.state.ask_ai", side_effect=RuntimeError("unexpected qa crash")):
+                    with self.assertLogs("gesturevoice.state", level="WARNING") as cm_st:
+                        ctrl._ask_ai_async("what is gravity")
+                        # Wait briefly for daemon thread to finish
+                        import time
+                        deadline = time.perf_counter() + 2.0
+                        while not done and time.perf_counter() < deadline:
+                            self._app.processEvents()
+                            time.sleep(0.02)
+                self.assertTrue(any("unexpected qa crash" in m for m in cm_st.output))
+            finally:
+                ctrl.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

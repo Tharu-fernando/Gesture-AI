@@ -122,7 +122,8 @@ def list_physical_microphones() -> list[AudioDeviceInfo]:
 
         hostapis = sd.query_hostapis()
         devices = sd.query_devices()
-    except Exception:
+    except Exception as exc:
+        logger.warning("Failed to list physical microphones: %s", exc)
         return []
 
     raw: list[tuple[int, AudioDeviceInfo]] = []
@@ -173,7 +174,8 @@ def list_virtual_audio_outputs() -> list[AudioDeviceInfo]:
 
         hostapis = sd.query_hostapis()
         devices = sd.query_devices()
-    except Exception:
+    except Exception as exc:
+        logger.warning("Failed to list virtual audio outputs: %s", exc)
         return []
 
     raw: list[tuple[int, AudioDeviceInfo]] = []

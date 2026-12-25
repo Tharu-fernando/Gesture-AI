@@ -860,7 +860,8 @@ class BackgroundReplacementEngine:
                             self._video_cap.release()
                             self._video_cap = cv2.VideoCapture(self._source_path)
                             ok, frm = self._video_cap.read()
-                        except Exception:
+                        except Exception as exc:
+                            logger.warning("Background video reopen fallback failed: %s", exc)
                             ok, frm = False, None
                 if ok and frm is not None and frm.size > 0:
                     frame_bgr = frm
