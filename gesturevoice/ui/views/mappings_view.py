@@ -286,14 +286,12 @@ class MappingsView(QWidget):
             return
 
         if mapping.modality == "gesture":
-            self.controller.trigger_gesture(mapping.id, 0.96)
-            if not self.controller.os_control_enabled:
-                self._show_feedback(
-                    f'Tested gesture "{mapping.trigger}" in PREVIEW mode — switch top bar to "OS Control: LIVE" for real OS actions.',
-                    COLORS["accent_warning"],
-                )
-            else:
-                self._show_feedback(f'Tested gesture "{mapping.trigger}" → {mapping.action}', COLORS["accent_vision"])
+            # Safety: UI Test buttons must NEVER send real OS mouse clicks or scrolls (prevents self-click loops).
+            self.controller.trigger_gesture(mapping.id, 0.96, simulate_only=True)
+            self._show_feedback(
+                f'Simulated gesture "{mapping.trigger}" → {mapping.action} (safe UI preview; use your hand on camera for live OS mouse control).',
+                COLORS["accent_vision"],
+            )
             return
 
         if not self.controller.voice_enabled:
