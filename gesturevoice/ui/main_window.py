@@ -175,6 +175,10 @@ class MainWindow(QMainWindow):
         self._setup_tray_icon()
         self._setup_demo_shortcuts()
         self._sync_stop_hotkey()
+        self.sidebar_ver_lbl.setText(f"v{__version__}  •  Stop: {self.controller.settings.stop_hotkey}")
+        self.stop_btn.setToolTip(
+            f"Emergency Stop ({self.controller.settings.stop_hotkey} works from any app; Esc inside this window)"
+        )
         self._select_page(0)
         self._sync_topbar_toggles()
 
@@ -352,11 +356,11 @@ class MainWindow(QMainWindow):
         self.sidebar_mode_lbl.setStyleSheet("color: #60A5FA; font-size: 10px; font-weight: 700;")
         self.sidebar_detail_lbl = QLabel("Vision: Starting...\nVoice: Starting...")
         self.sidebar_detail_lbl.setStyleSheet("font-size: 11px; color: #CBD5E1;")
-        ver_lbl = QLabel(f"v{__version__}  •  Esc = Stop")
-        ver_lbl.setObjectName("MutedLabel")
+        self.sidebar_ver_lbl = QLabel(f"v{__version__}  •  Stop: {self.controller.settings.stop_hotkey}")
+        self.sidebar_ver_lbl.setObjectName("MutedLabel")
         info_layout.addWidget(self.sidebar_mode_lbl)
         info_layout.addWidget(self.sidebar_detail_lbl)
-        info_layout.addWidget(ver_lbl)
+        info_layout.addWidget(self.sidebar_ver_lbl)
         layout.addWidget(info_card)
 
         return sidebar
@@ -418,7 +422,9 @@ class MainWindow(QMainWindow):
         self.stop_btn = QPushButton("Stop")
         self.stop_btn.setObjectName("DangerButton")
         self.stop_btn.setStyleSheet(compact_btn)
-        self.stop_btn.setToolTip("Immediately halt active operations (Esc)")
+        self.stop_btn.setToolTip(
+            f"Emergency Stop ({self.controller.settings.stop_hotkey} works from any app; Esc inside this window)"
+        )
         self.stop_btn.clicked.connect(self.controller.stop_all_operations)
 
         # Single Mini HUD button (duplicate removed from sidebar)
@@ -902,6 +908,10 @@ class MainWindow(QMainWindow):
                 self._voice_restart_timer.start()
 
         self._sync_stop_hotkey()
+        self.sidebar_ver_lbl.setText(f"v{__version__}  •  Stop: {self.controller.settings.stop_hotkey}")
+        self.stop_btn.setToolTip(
+            f"Emergency Stop ({self.controller.settings.stop_hotkey} works from any app; Esc inside this window)"
+        )
 
     def closeEvent(self, event: QCloseEvent) -> None:
         """Stop all workers, hotkeys, camera, mic, and helpers in parallel within < 3 seconds."""

@@ -212,6 +212,43 @@ class TestFeatureStatusFixes(unittest.TestCase):
             finally:
                 ctrl2.shutdown()
 
+    def test_05_high_stop_hotkey_ui_control_and_truthful_sidebar_label(self) -> None:
+        """High F105 & Medium F016: SettingsView must expose stop_hotkey and Sidebar must show the true global stop hotkey (not Esc = Stop)."""
+        from unittest.mock import patch
+        from gesturevoice.ui.main_window import MainWindow
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "settings.json"
+            ctrl = AppController(settings_path=cfg_path)
+            with (
+                patch.object(MainWindow, "_start_camera", lambda self: None),
+                patch.object(MainWindow, "_start_voice", lambda self: None),
+                patch.object(MainWindow, "_sync_stop_hotkey", lambda self: None),
+                patch.object(MainWindow, "_sync_ptt_hotkey", lambda self: None),
+            ):
+                win = MainWindow(ctrl)
+                try:
+                    self.assertTrue(
+                        hasattr(win.settings_view, "stop_hotkey_combo"),
+                        "SettingsView must provide a stop_hotkey_combo UI control",
+                    )
+                    self.assertNotIn("Esc = Stop", win.sidebar_ver_lbl.text())
+                    self.assertIn("Ctrl+Alt+X", win.sidebar_ver_lbl.text())
+
+                    # Changing stop hotkey in UI updates settings, persists, and updates sidebar label live
+                    win.settings_view.stop_hotkey_combo.setCurrentText("Ctrl+Alt+Z")
+                    win.settings_view._on_stop_hotkey_changed()
+                    self.assertEqual(ctrl.settings.stop_hotkey, "Ctrl+Alt+Z")
+                    self.assertIn("Ctrl+Alt+Z", win.sidebar_ver_lbl.text())
+                finally:
+                    win.close()
+
+            ctrl2 = AppController(settings_path=cfg_path)
+            try:
+                self.assertEqual(ctrl2.settings.stop_hotkey, "Ctrl+Alt+Z")
+            finally:
+                ctrl2.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

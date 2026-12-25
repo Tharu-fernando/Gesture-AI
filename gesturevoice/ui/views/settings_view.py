@@ -583,8 +583,20 @@ class SettingsView(QWidget):
         self.opacity_slider, opacity_row = self._make_slider(s.hud_opacity, "%", minimum=55, maximum=100)
         self.opacity_slider.valueChanged.connect(lambda v: controller.update_settings(hud_opacity=v))
 
+        self.stop_hotkey_combo = QComboBox()
+        self.stop_hotkey_combo.setEditable(True)
+        self.stop_hotkey_combo.addItems(["Ctrl+Alt+X", "Ctrl+Alt+Z", "Ctrl+Alt+End", "Ctrl+Alt+Pause"])
+        self.stop_hotkey_combo.setCurrentText(s.stop_hotkey)
+        self.stop_hotkey_combo.setToolTip(
+            "Global Emergency Stop hotkey (works while any app is focused). Releases all mouse buttons & keys and pauses gestures + voice."
+        )
+        self.stop_hotkey_combo.activated.connect(self._on_stop_hotkey_changed)
+        if self.stop_hotkey_combo.lineEdit() is not None:
+            self.stop_hotkey_combo.lineEdit().editingFinished.connect(self._on_stop_hotkey_changed)
+
         hud_form.addRow("Fusion Coordination:", self.fusion_combo)
         hud_form.addRow("Floating HUD Opacity:", opacity_row)
+        hud_form.addRow("Emergency Stop Hotkey:", self.stop_hotkey_combo)
         hud_layout.addLayout(hud_form)
         layout.addWidget(hud_card)
 
@@ -815,6 +827,11 @@ class SettingsView(QWidget):
         spec = self.ptt_hotkey_combo.currentText().strip()
         if spec and spec != self.controller.settings.ptt_hotkey:
             self.controller.update_settings(ptt_hotkey=spec)
+
+    def _on_stop_hotkey_changed(self, *_args) -> None:
+        spec = self.stop_hotkey_combo.currentText().strip()
+        if spec and spec != self.controller.settings.stop_hotkey:
+            self.controller.update_settings(stop_hotkey=spec)
 
     def _on_ptt_hotkey_status(self, ok: bool, message: str) -> None:
         col = COLORS["accent_fusion"] if ok else COLORS["accent_danger"]
