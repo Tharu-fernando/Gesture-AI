@@ -19,8 +19,9 @@ from PySide6.QtWidgets import (
 )
 
 from gesturevoice.services.gesture_engine import HAND_CONNECTIONS, HandTrackingResult
+from gesturevoice.services.health_monitor import DARK_CAMERA_MESSAGE
 from gesturevoice.services.invisibility_engine import InvisibilityStatus
-from gesturevoice.services.virtual_camera import is_obs_virtualcam_installed
+from gesturevoice.services.virtual_camera import VirtualCamStatus, is_obs_virtualcam_installed
 from gesturevoice.state import AppController
 from gesturevoice.theme import COLORS
 
@@ -41,6 +42,7 @@ class _VideoCanvas(QWidget):
         self._is_live: bool = False
         self._video_draw_rect: QRectF = QRectF()
         self._hand_result: HandTrackingResult | None = None
+        self._last_hand_seen_ts: float = 0.0
         self._inv_status: InvisibilityStatus = InvisibilityStatus()
 
         # Active simulated / detected gesture overlay state
@@ -77,6 +79,8 @@ class _VideoCanvas(QWidget):
 
     def set_hand_result(self, result: HandTrackingResult) -> None:
         self._hand_result = result
+        if result.hand_present:
+            self._last_hand_seen_ts = time.perf_counter()
         self.update()
 
     def set_invisibility_status(self, status: InvisibilityStatus) -> None:
@@ -144,9 +148,11 @@ class _VideoCanvas(QWidget):
             self._draw_gesture_simulation(painter, rect)
             self._draw_invisibility_overlays(painter, rect)
 
-        # Paused dim banner
+        # Paused or helpful guidance banners ("Paused - hold open palm to resume", "Too dark", "No hand found")
         if self.controller.gesture_paused and self.controller.gesture_enabled:
             self._draw_paused_banner(painter, rect)
+        elif self._is_live and self.controller.gesture_enabled and self.controller.settings.show_overlay_hud:
+            self._draw_guidance_banner(painter, rect)
 
         # Screenshot shutter flash
         if self._flash_alpha > 0.01:
@@ -281,17 +287,18 @@ class _VideoCanvas(QWidget):
 
         # Case 1: MediaPipe 21-point hand skeleton
         if len(res.landmarks) == 21:
-            # Subtle dashed active control zone guide (maps to full screen)
-            zone = QRectF(
-                target.left() + 0.14 * target.width(),
-                target.top() + 0.14 * target.height(),
-                0.72 * target.width(),
-                0.72 * target.height(),
-            )
-            zone_pen = QPen(QColor(34, 211, 238, 55), 1.0, Qt.PenStyle.DashLine)
-            painter.setPen(zone_pen)
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawRoundedRect(zone, 10, 10)
+            # Show absolute zone guide ONLY in MS Paint Draw Mode (cursor control is touchpad-relative anywhere)
+            if self.controller.draw_mode_active:
+                zone = QRectF(
+                    target.left() + 0.14 * target.width(),
+                    target.top() + 0.14 * target.height(),
+                    0.72 * target.width(),
+                    0.72 * target.height(),
+                )
+                zone_pen = QPen(QColor(34, 211, 238, 55), 1.0, Qt.PenStyle.DashLine)
+                painter.setPen(zone_pen)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawRoundedRect(zone, 10, 10)
 
             bone_col = QColor(COLORS["accent_warning"] if self.controller.gesture_paused else COLORS["accent_vision"])
             bone_col.setAlpha(220)
@@ -311,11 +318,18 @@ class _VideoCanvas(QWidget):
                     painter.setBrush(QColor("#E2E8F0"))
                     painter.drawEllipse(qp, 3.2, 3.2)
 
-            # Live pinch connector highlight
-            if res.gesture_id in ("g_pinch_click", "g_draw_pen"):
+            # Live pinch / drag / right-click highlight
+            if res.gesture_id in ("g_pinch_click", "g_pinch_drag", "g_double_click", "g_draw_pen"):
                 p4, p8 = _map(res.landmarks[4]), _map(res.landmarks[8])
                 mid = QPointF((p4.x() + p8.x()) * 0.5, (p4.y() + p8.y()) * 0.5)
                 pen_col = QColor("#F472B6") if res.gesture_id == "g_draw_pen" else QColor(COLORS["accent_fusion"])
+                painter.setPen(QPen(pen_col, 2.6))
+                painter.setBrush(QColor(pen_col.red(), pen_col.green(), pen_col.blue(), 80))
+                painter.drawEllipse(mid, 14, 14)
+            elif res.gesture_id == "g_right_click":
+                p4, p12 = _map(res.landmarks[4]), _map(res.landmarks[12])
+                mid = QPointF((p4.x() + p12.x()) * 0.5, (p4.y() + p12.y()) * 0.5)
+                pen_col = QColor(COLORS["accent_voice"])
                 painter.setPen(QPen(pen_col, 2.6))
                 painter.setBrush(QColor(pen_col.red(), pen_col.green(), pen_col.blue(), 80))
                 painter.drawEllipse(mid, 14, 14)
@@ -420,19 +434,19 @@ class _VideoCanvas(QWidget):
             live_text,
         )
 
-        # Top-right gesture engine status badge
+        # Top-right gesture engine status badge (always clearly ACTIVE or PAUSED)
         if not self.controller.gesture_enabled:
             g_text = "GESTURES OFF"
             g_col = QColor(COLORS["text_muted"])
         elif self.controller.gesture_paused:
-            g_text = "PAUSED (OPEN PALM)"
+            g_text = "PAUSED"
             g_col = QColor(COLORS["accent_warning"])
         elif self.controller.draw_mode_active:
             g_text = "DRAW MODE (PAINT)"
             g_col = QColor("#F472B6")
         else:
-            g_text = "VISION TRACKING READY"
-            g_col = QColor(COLORS["accent_vision"])
+            g_text = "ACTIVE"
+            g_col = QColor(COLORS["accent_fusion"])
 
         badge_w = 166
         badge_rect = QRectF(w - badge_w - 28, 22, badge_w, 26)
@@ -568,18 +582,27 @@ class _VideoCanvas(QWidget):
                     "Step out of camera view to capture your empty room...",
                 )
             else:
-                painter.setPen(QColor(COLORS["accent_fusion"]))
-                painter.setFont(QFont("Segoe UI", 13, QFont.Weight.Bold))
-                painter.drawText(
-                    QRectF(box.left(), box.top() + 26, box.width(), 30),
-                    Qt.AlignmentFlag.AlignCenter,
-                    "Capturing Empty Room...",
-                )
+                if st.person_in_view:
+                    painter.setPen(QColor(COLORS["accent_warning"]))
+                    painter.setFont(QFont("Segoe UI", 12, QFont.Weight.Bold))
+                    painter.drawText(
+                        QRectF(box.left() + 12, box.top() + 22, box.width() - 24, 38),
+                        Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
+                        "Person detected — step out of view!",
+                    )
+                else:
+                    painter.setPen(QColor(COLORS["accent_fusion"]))
+                    painter.setFont(QFont("Segoe UI", 13, QFont.Weight.Bold))
+                    painter.drawText(
+                        QRectF(box.left(), box.top() + 26, box.width(), 30),
+                        Qt.AlignmentFlag.AlignCenter,
+                        f"Capturing Empty Room ({st.valid_samples_captured}/8)...",
+                    )
                 bar_bg = QRectF(box.left() + 34, box.top() + 74, box.width() - 68, 12)
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(QColor("#1E293B"))
                 painter.drawRoundedRect(bar_bg, 6, 6)
-                painter.setBrush(QColor(COLORS["accent_fusion"]))
+                painter.setBrush(QColor(COLORS["accent_warning"] if st.person_in_view else COLORS["accent_fusion"]))
                 painter.drawRoundedRect(
                     QRectF(bar_bg.left(), bar_bg.top(), bar_bg.width() * st.bg_capture_progress, bar_bg.height()),
                     6,
@@ -589,27 +612,58 @@ class _VideoCanvas(QWidget):
 
         # 2. Sleek top-center Invisibility Active badge
         if st.enabled or st.alpha > 0.2:
-            badge_w = 310
+            if not st.has_background:
+                badge_w = min(rect.width() - 40, 410)
+                note = "No empty background captured — blur fallback (say 'Capture background')"
+                border_c = QColor(COLORS["accent_warning"])
+                text_c = QColor("#FDE68A")
+            else:
+                badge_w = 320
+                note = "INVISIBLE MODE  •  Raise both hands or say 'Reappear'"
+                border_c = QColor(COLORS["accent_voice"])
+                text_c = QColor("#DDD6FE")
             badge = QRectF(cx - badge_w / 2, 58, badge_w, 28)
-            painter.setPen(QPen(QColor(COLORS["accent_voice"]), 1.2))
+            painter.setPen(QPen(border_c, 1.2))
             painter.setBrush(QColor(24, 16, 48, 215))
             painter.drawRoundedRect(badge, 14, 14)
-            painter.setPen(QColor("#DDD6FE"))
+            painter.setPen(text_c)
             painter.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
-            note = "INVISIBLE MODE  •  Raise both hands to reappear"
-            if not st.has_background:
-                note = "CLOAK ON (Click 'Capture BG' for empty room)"
             painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, note)
 
     def _draw_paused_banner(self, painter: QPainter, rect: QRectF) -> None:
-        banner_w = 270
+        banner_w = min(rect.width() - 40, 320)
         banner_rect = QRectF(rect.center().x() - banner_w / 2, 60, banner_w, 30)
         painter.setPen(QPen(QColor(COLORS["accent_warning"]), 1.2))
-        painter.setBrush(QColor(55, 38, 8, 210))
+        painter.setBrush(QColor(55, 38, 8, 220))
         painter.drawRoundedRect(banner_rect, 15, 15)
         painter.setPen(QColor("#FDE68A"))
         painter.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
-        painter.drawText(banner_rect, Qt.AlignmentFlag.AlignCenter, "GESTURE CONTROL PAUSED")
+        painter.drawText(banner_rect, Qt.AlignmentFlag.AlignCenter, "Paused - hold open palm to resume")
+
+    def _draw_guidance_banner(self, painter: QPainter, rect: QRectF) -> None:
+        res = self._hand_result
+        msg = ""
+        border_c = QColor(COLORS["accent_warning"])
+        text_c = QColor("#FDE68A")
+        if res is not None and res.frame_too_dark:
+            msg = DARK_CAMERA_MESSAGE
+        elif (
+            (res is None or (not res.hand_present and not res.tracking_lost_grace))
+            and (self._last_hand_seen_ts == 0.0 or (time.perf_counter() - self._last_hand_seen_ts) > 0.7)
+        ):
+            msg = "No hand found"
+            border_c = QColor(COLORS["accent_vision"])
+            text_c = QColor("#E0F2FE")
+        if not msg:
+            return
+        banner_w = min(rect.width() - 28, 460 if "lens cover" in msg else 300)
+        banner_rect = QRectF(rect.center().x() - banner_w / 2, rect.height() - 44, banner_w, 28)
+        painter.setPen(QPen(border_c, 1.1))
+        painter.setBrush(QColor(11, 16, 28, 210))
+        painter.drawRoundedRect(banner_rect, 14, 14)
+        painter.setPen(text_c)
+        painter.setFont(QFont("Segoe UI", 9, QFont.Weight.DemiBold))
+        painter.drawText(banner_rect, Qt.AlignmentFlag.AlignCenter, msg)
 
 
 class CameraViewCard(QFrame):
@@ -676,10 +730,22 @@ class CameraViewCard(QFrame):
         self.canvas = _VideoCanvas(controller, self)
         layout.addWidget(self.canvas, 1)
 
-        # Discord / Zoom / OBS Output Footer Bar
+        # Discord / Zoom / Meet / Teams Virtual Camera Footer Bar
         stream_bar = QHBoxLayout()
         stream_bar.setSpacing(8)
-        self.stream_status_lbl = QLabel("Discord / Zoom / Meet Output: Ready")
+        self.vcam_state_badge = QLabel("Virtual Cam: OFF")
+        self.vcam_state_badge.setStyleSheet(
+            f"color: {COLORS['text_secondary']}; font-size: 11px; font-weight: 700; "
+            f"background: rgba(148,163,184,0.12); border: 1px solid {COLORS['border']}; "
+            "border-radius: 6px; padding: 3px 8px;"
+        )
+
+        drv_ok = is_obs_virtualcam_installed()
+        self.stream_status_lbl = QLabel(
+            "OBS Virtual Camera: Ready (1280×720 @ 30 FPS)"
+            if drv_ok
+            else "OBS Virtual Camera: Not Installed — click Setup"
+        )
         self.stream_status_lbl.setObjectName("MutedLabel")
         self.stream_status_lbl.setMinimumWidth(0)
         self.stream_status_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
@@ -691,14 +757,15 @@ class CameraViewCard(QFrame):
         )
         self.popout_btn.clicked.connect(controller.open_stream_popout)
 
-        self.vcam_btn = QPushButton("Virtual Cam: Off")
+        self.vcam_btn = QPushButton("Start Virtual Camera")
         self.vcam_btn.setStyleSheet(btn_pad)
         self.vcam_btn.setCheckable(True)
         self.vcam_btn.setToolTip(
-            "Streams your clean live/invisible feed directly into 'OBS Virtual Camera' for Discord, Zoom, Meet & Teams."
+            "Start/Stop streaming your clean processed feed to 'OBS Virtual Camera' for Zoom, Discord, Meet & Teams."
         )
         self.vcam_btn.clicked.connect(self._on_vcam_clicked)
 
+        stream_bar.addWidget(self.vcam_state_badge)
         stream_bar.addWidget(self.stream_status_lbl, 1)
         stream_bar.addWidget(self.popout_btn)
         stream_bar.addWidget(self.vcam_btn)
@@ -708,12 +775,14 @@ class CameraViewCard(QFrame):
         controller.hand_tracked.connect(self.canvas.set_hand_result)
         controller.invisibility_status_changed.connect(self._on_invisibility_status)
         controller.virtual_cam_status_changed.connect(self._on_virtual_cam_status)
+        controller.virtual_cam_telemetry_changed.connect(self._on_virtual_cam_telemetry)
         controller.gesture_detected.connect(self.canvas.show_gesture_effect)
         controller.gesture_paused_changed.connect(self._sync_pause_button)
         controller.camera_enabled_changed.connect(self._sync_camera_button)
         controller.system_stopped.connect(self.canvas.clear_gesture_effect)
         controller.screenshot_flash.connect(self.canvas.trigger_flash)
         controller.settings_changed.connect(self._sync_settings)
+        self._on_virtual_cam_telemetry(controller.virtual_cam_status)
 
     def on_frame_ready(self, image: QImage, fps: float, resolution: str) -> None:
         self.canvas.set_frame(image, fps, resolution)
@@ -746,50 +815,101 @@ class CameraViewCard(QFrame):
 
     def _on_vcam_clicked(self, checked: bool) -> None:
         if checked and not is_obs_virtualcam_installed():
+            self.vcam_btn.blockSignals(True)
+            self.vcam_btn.setChecked(False)
+            self.vcam_btn.blockSignals(False)
             box = QMessageBox(self)
             box.setWindowTitle("OBS Virtual Camera Driver Required")
             box.setText(
-                "To appear as a selectable webcam ('OBS Virtual Camera') inside Discord, Zoom, or Google Meet, "
-                "install free OBS Studio once from obsproject.com (you do not need to keep OBS running).\n\n"
-                "You can still start the Virtual Cam buffer now, OR open 'Stream Pop-Out' immediately for Discord Screen Share."
+                "To appear as a selectable webcam ('OBS Virtual Camera') inside Zoom, Discord, Google Meet, "
+                "or Microsoft Teams, install free OBS Studio once from obsproject.com.\n\n"
+                "You do NOT need to keep OBS Studio open — GestureVoice streams directly into its driver.\n\n"
+                "Alternative: Open 'Stream Pop-Out' immediately for Discord Screen Share or OBS Window Capture."
             )
             btn_popout = box.addButton("Open Stream Pop-Out", QMessageBox.ButtonRole.AcceptRole)
-            btn_download = box.addButton("Open obsproject.com", QMessageBox.ButtonRole.ActionRole)
-            btn_start = box.addButton("Start Buffer Anyway", QMessageBox.ButtonRole.YesRole)
-            box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+            btn_download = box.addButton("Download OBS Studio", QMessageBox.ButtonRole.ActionRole)
+            box.addButton("Close", QMessageBox.ButtonRole.RejectRole)
             box.exec()
             clicked = box.clickedButton()
             if clicked == btn_popout:
-                self.vcam_btn.setChecked(False)
                 self.controller.open_stream_popout()
-                return
-            if clicked == btn_download:
-                self.vcam_btn.setChecked(False)
+            elif clicked == btn_download:
                 import webbrowser
 
                 webbrowser.open("https://obsproject.com/download")
-                return
-            if clicked != btn_start:
-                self.vcam_btn.setChecked(False)
-                return
+            self._on_virtual_cam_telemetry(
+                VirtualCamStatus(
+                    state="error",
+                    active=False,
+                    backend_available=False,
+                    message="Virtual Cam: ERROR",
+                    error="OBS Virtual Camera driver not installed (install OBS Studio from obsproject.com).",
+                )
+            )
+            return
         self.controller.set_virtual_cam_enabled(checked)
 
     def _on_virtual_cam_status(self, active: bool, message: str) -> None:
+        # Fallback handler if legacy (bool, str) signal arrives without telemetry
+        if not active and "error" in message.lower():
+            st = VirtualCamStatus(
+                state="error",
+                active=False,
+                backend_available=is_obs_virtualcam_installed(),
+                message=message,
+                error=message,
+            )
+            self._on_virtual_cam_telemetry(st)
+
+    def _on_virtual_cam_telemetry(self, st: VirtualCamStatus) -> None:
         self.vcam_btn.blockSignals(True)
-        self.vcam_btn.setChecked(active)
-        self.vcam_btn.setText("Virtual Cam: LIVE" if active else "Virtual Cam: Off")
-        self.vcam_btn.setObjectName("FusionButton" if active else "")
+        is_on = st.state in ("starting", "live")
+        self.vcam_btn.setChecked(is_on)
+        self.vcam_btn.setText("Stop Virtual Camera" if is_on else "Start Virtual Camera")
+        self.vcam_btn.setObjectName("FusionButton" if st.state == "live" else "")
         self.vcam_btn.style().unpolish(self.vcam_btn)
         self.vcam_btn.style().polish(self.vcam_btn)
         self.vcam_btn.blockSignals(False)
-        self.stream_status_lbl.setText(
-            f"● {message}" if active else "Discord / Zoom / Meet Output: Ready"
+
+        if st.state == "live":
+            badge_text = "Virtual Cam: LIVE"
+            badge_col = COLORS["accent_fusion"]
+            badge_bg = "rgba(16,185,129,0.16)"
+            fps_val = st.fps if st.fps > 0.5 else float(st.target_fps)
+            detail = f"● {st.backend_name} • {st.resolution_text} • {fps_val:.0f} FPS"
+            detail_col = COLORS["accent_fusion"]
+        elif st.state == "starting":
+            badge_text = "Virtual Cam: STARTING"
+            badge_col = COLORS["accent_warning"]
+            badge_bg = "rgba(245,158,11,0.16)"
+            detail = f"Initializing {st.backend_name} ({st.resolution_text} @ {st.target_fps} FPS)..."
+            detail_col = COLORS["accent_warning"]
+        elif st.state == "error":
+            badge_text = "Virtual Cam: ERROR"
+            badge_col = COLORS["accent_danger"]
+            badge_bg = "rgba(239,68,68,0.16)"
+            detail = st.error or st.message
+            detail_col = COLORS["accent_danger"]
+        else:
+            badge_text = "Virtual Cam: OFF"
+            badge_col = COLORS["text_secondary"]
+            badge_bg = "rgba(148,163,184,0.12)"
+            detail = (
+                f"{st.backend_name}: Available ({st.resolution_text} @ {st.target_fps} FPS)"
+                if st.backend_available
+                else f"{st.backend_name}: Driver Not Installed (install OBS Studio)"
+            )
+            detail_col = COLORS["text_secondary"]
+
+        self.vcam_state_badge.setText(badge_text)
+        self.vcam_state_badge.setStyleSheet(
+            f"color: {badge_col}; font-size: 11px; font-weight: 700; "
+            f"background: {badge_bg}; border: 1px solid {badge_col}; "
+            "border-radius: 6px; padding: 3px 8px;"
         )
-        self.stream_status_lbl.setStyleSheet(
-            f"color: {COLORS['accent_fusion']}; font-size: 12px; font-weight: 600;"
-            if active
-            else f"color: {COLORS['text_secondary']}; font-size: 12px;"
-        )
+        self.stream_status_lbl.setText(detail)
+        self.stream_status_lbl.setToolTip(detail)
+        self.stream_status_lbl.setStyleSheet(f"color: {detail_col}; font-size: 12px; font-weight: 600;")
 
     def _sync_pause_button(self, paused: bool) -> None:
         self.pause_btn.setText("Resume" if paused else "Pause")

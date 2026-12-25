@@ -124,18 +124,24 @@ class VoiceEngineCard(QFrame):
         title_col.setSpacing(2)
         title = QLabel("Voice Engine")
         title.setObjectName("SectionTitle")
-        self.subtitle = QLabel("Always listening  •  English (US)")
+        self.subtitle = QLabel(controller.voice_state_label)
         self.subtitle.setObjectName("MutedLabel")
         self.subtitle.setMinimumWidth(0)
         self.subtitle.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.engine_indicator_lbl = QLabel(controller.voice_engine_indicator)
+        self.engine_indicator_lbl.setMinimumWidth(0)
+        self.engine_indicator_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         title_col.addWidget(title)
         title_col.addWidget(self.subtitle)
+        title_col.addWidget(self.engine_indicator_lbl)
         header.addLayout(title_col, 1)
 
         btn_pad = "padding: 6px 10px; font-size: 12px;"
         self.ptt_btn = QPushButton("Hold to Speak")
         self.ptt_btn.setStyleSheet(btn_pad)
-        self.ptt_btn.setToolTip("Optional: hold while speaking a command, or just speak hands-free anytime")
+        self.ptt_btn.setToolTip(
+            f"Hold this button (or press {controller.settings.ptt_hotkey} from any app) while speaking, then release."
+        )
         self.ptt_btn.pressed.connect(self._on_ptt_pressed)
         self.ptt_btn.released.connect(self._on_ptt_released)
 
@@ -210,14 +216,22 @@ class VoiceEngineCard(QFrame):
         controller.voice_enabled_changed.connect(self._sync_voice_state)
         controller.voice_command_detected.connect(self._on_voice_detected)
         controller.voice_status_changed.connect(self.on_voice_status)
+        controller.voice_listening_state_changed.connect(self._on_listening_state_changed)
+        controller.voice_engine_indicator_changed.connect(self._on_engine_indicator_changed)
+        controller.ptt_hotkey_status_changed.connect(self._on_hotkey_status)
         controller.system_stopped.connect(self._on_system_stopped)
         controller.settings_changed.connect(self._sync_settings)
+        self._on_listening_state_changed(controller.voice_state_key, controller.voice_state_label)
+        self._on_engine_indicator_changed(controller.voice_engine_indicator, controller.voice_online_armed)
 
     def set_audio_level(self, level: float) -> None:
         self.waveform.set_audio_level(level)
 
+    def set_ptt_active(self, active: bool) -> None:
+        self.ptt_btn.setText("Listening..." if active else "Hold to Speak")
+
     def _on_ptt_pressed(self) -> None:
-        self.ptt_btn.setText("Recording...")
+        self.ptt_btn.setText("Listening...")
         self.ptt_pressed.emit()
 
     def _on_ptt_released(self) -> None:
@@ -229,8 +243,41 @@ class VoiceEngineCard(QFrame):
         self.action_lbl.setText(text)
         self.action_lbl.setStyleSheet(f"color: {COLORS['accent_vision']}; font-size: 12px;")
 
-    def on_voice_status(self, status_text: str, _is_live: bool) -> None:
-        self.subtitle.setText(status_text)
+    def on_voice_status(self, status_text: str, is_live: bool) -> None:
+        if not is_live:
+            self.subtitle.setText(status_text)
+        else:
+            self._on_listening_state_changed(self.controller.voice_state_key, self.controller.voice_state_label)
+
+    def _on_hotkey_status(self, ok: bool, message: str) -> None:
+        if not ok and message:
+            self.action_lbl.setText(message)
+            self.action_lbl.setStyleSheet(f"color: {COLORS['accent_warning']}; font-size: 12px;")
+
+    def _on_listening_state_changed(self, state_key: str, label: str) -> None:
+        self.subtitle.setText(f"{label}  •  {self.controller.settings.voice_language}")
+        is_actively_listening = state_key in ("listening", "processing")
+        self.waveform.set_listening(is_actively_listening)
+        if state_key == "muted":
+            self.action_lbl.setText("Muted — voice processing stopped")
+            self.action_lbl.setStyleSheet(f"color: {COLORS['accent_warning']}; font-size: 12px;")
+        elif state_key == "loading":
+            self.action_lbl.setText(label or "Loading voice model")
+            self.action_lbl.setStyleSheet(f"color: {COLORS['accent_vision']}; font-size: 12px;")
+        elif state_key == "unavailable":
+            self.action_lbl.setText(label)
+            self.action_lbl.setStyleSheet(f"color: {COLORS['accent_danger']}; font-size: 12px;")
+        elif state_key == "listening":
+            self.action_lbl.setText("Listening...")
+            self.action_lbl.setStyleSheet(f"color: {COLORS['accent_fusion']}; font-size: 12px;")
+        elif state_key == "processing":
+            self.action_lbl.setText("Processing...")
+            self.action_lbl.setStyleSheet(f"color: {COLORS['accent_vision']}; font-size: 12px;")
+
+    def _on_engine_indicator_changed(self, text: str, is_online: bool) -> None:
+        self.engine_indicator_lbl.setText(text)
+        col = COLORS["accent_warning"] if is_online else COLORS["accent_fusion"]
+        self.engine_indicator_lbl.setStyleSheet(f"color: {col}; font-size: 11px; font-weight: 600;")
 
     def _on_mic_toggled(self, checked: bool) -> None:
         self.controller.set_voice_enabled(checked)
@@ -246,13 +293,7 @@ class VoiceEngineCard(QFrame):
         self.mic_btn.setChecked(enabled)
         self.mic_btn.setText("Mic: On" if enabled else "Mic: Muted")
         self.mic_btn.blockSignals(False)
-        self.waveform.set_listening(enabled)
-        if not enabled:
-            self.action_lbl.setText("Microphone muted — voice commands paused")
-            self.action_lbl.setStyleSheet(f"color: {COLORS['accent_warning']}; font-size: 12px;")
-        else:
-            self.action_lbl.setText("Listening for voice commands...")
-            self.action_lbl.setStyleSheet(f"color: {COLORS['accent_fusion']}; font-size: 12px;")
+        self._on_listening_state_changed(self.controller.voice_state_key, self.controller.voice_state_label)
 
     def _on_voice_detected(self, transcript: str, action: str, confidence: float) -> None:
         pct = int(confidence * 100)
@@ -269,5 +310,7 @@ class VoiceEngineCard(QFrame):
         self.action_lbl.setStyleSheet(f"color: {COLORS['accent_danger']}; font-size: 12px; font-weight: 600;")
 
     def _sync_settings(self, settings) -> None:
-        mode = f'Wake word "{settings.wake_word}"' if settings.wake_word_enabled else "Always listening"
-        self.subtitle.setText(f"{mode}  •  {settings.voice_language}")
+        self.ptt_btn.setToolTip(
+            f"Hold this button (or press {settings.ptt_hotkey} from any app) while speaking, then release."
+        )
+        self._on_listening_state_changed(self.controller.voice_state_key, self.controller.voice_state_label)

@@ -1,13 +1,31 @@
-# Virtual environment
+# Virtual environments
 .venv/
 venv/
 
-# Python bytecode
+# Python bytecode & packaging build artifacts
 __pycache__/
 *.py[cod]
+build/
+dist/
+*.egg-info/
+*.spec
+
+# Secrets & local environment files (NEVER commit API keys)
+.env
+.env.*
+
+# Logs & local voice benchmark recordings
+logs/
+*.log
+recordings/
+*.wav
 
 # Editor / OS
 .vscode/
 .idea/
 Thumbs.db
 .DS_Store
+
+# Explicitly preserve required bundled AI model files in gesturevoice/assets/
+!gesturevoice/assets/
+!gesturevoice/assets/**

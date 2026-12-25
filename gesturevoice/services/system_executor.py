@@ -15,12 +15,33 @@ import webbrowser
 from datetime import datetime
 from pathlib import Path
 
-import pyautogui
 from PIL import ImageGrab
 
-# Disable PyAutoGUI's default 100ms delay for responsive real-time hand cursor tracking
-pyautogui.PAUSE = 0
-pyautogui.FAILSAFE = True
+# User-facing message when Windows UIPI blocks simulated input to an elevated app
+UIPI_BLOCKED_MESSAGE = "Windows does not allow control of this app"
+
+
+class _LazyPyAutoGUI:
+    """Delays importing pyautogui until first actual call so it never forces legacy System DPI
+    awareness before Qt initializes Per-Monitor V2 DPI awareness on Windows."""
+
+    def __init__(self) -> None:
+        self._mod = None
+
+    def _load(self):
+        if self._mod is None:
+            import pyautogui as _pg
+
+            _pg.PAUSE = 0
+            _pg.FAILSAFE = True
+            self._mod = _pg
+        return self._mod
+
+    def __getattr__(self, name: str):
+        return getattr(self._load(), name)
+
+
+pyautogui = _LazyPyAutoGUI()
 
 # Windows virtual key codes for media & volume control
 _VK_VOLUME_MUTE = 0xAD
@@ -37,7 +58,11 @@ _INPUT_MOUSE = 0
 _MOUSEEVENTF_MOVE = 0x0001
 _MOUSEEVENTF_LEFTDOWN = 0x0002
 _MOUSEEVENTF_LEFTUP = 0x0004
+_MOUSEEVENTF_RIGHTDOWN = 0x0008
+_MOUSEEVENTF_RIGHTUP = 0x0010
+_MOUSEEVENTF_WHEEL = 0x0800
 _MOUSEEVENTF_HWHEEL = 0x01000
+_MOUSEEVENTF_VIRTUALDESK = 0x4000
 _MOUSEEVENTF_ABSOLUTE = 0x8000
 _WHEEL_DELTA = 120
 
@@ -129,33 +154,170 @@ class _POINT(ctypes.Structure):
     _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
 
 
-class _CursorGlide:
-    """Moves the real cursor toward the latest hand target at ~144 Hz.
+def _get_virtual_screen_rect() -> tuple[int, int, int, int]:
+    """Return `(left, top, width, height)` spanning all monitors with DPI awareness."""
+    if platform.system() == "Windows":
+        try:
+            u32 = ctypes.windll.user32
+            left = int(u32.GetSystemMetrics(76))    # SM_XVIRTUALSCREEN
+            top = int(u32.GetSystemMetrics(77))     # SM_YVIRTUALSCREEN
+            width = int(u32.GetSystemMetrics(78))   # SM_CXVIRTUALSCREEN
+            height = int(u32.GetSystemMetrics(79))  # SM_CYVIRTUALSCREEN
+            if width > 0 and height > 0:
+                return left, top, width, height
+        except Exception:
+            pass
+    w, h = pyautogui.size()
+    return 0, 0, int(w), int(h)
 
-    The camera only delivers ~30 hand positions per second; jumping straight to each one looks
-    steppy on a 60-144 Hz display. This thread glides between targets with a ~18 ms time constant,
-    and goes idle (leaving the physical mouse alone) once targets stop arriving.
+
+def _get_primary_screen_size() -> tuple[int, int]:
+    """Return primary monitor `(width, height)` via Win32 without importing pyautogui at startup."""
+    if platform.system() == "Windows":
+        try:
+            u32 = ctypes.windll.user32
+            w = int(u32.GetSystemMetrics(0))  # SM_CXSCREEN
+            h = int(u32.GetSystemMetrics(1))  # SM_CYSCREEN
+            if w > 0 and h > 0:
+                return w, h
+        except Exception:
+            pass
+    w, h = pyautogui.size()
+    return int(w), int(h)
+
+
+def _is_process_elevated_win32(process_handle: int) -> bool | None:
+    """Return True if the given Win32 process handle has an elevated (admin) token, False if not, None on error."""
+    try:
+        advapi32 = ctypes.windll.advapi32
+        kernel32 = ctypes.windll.kernel32
+        token = ctypes.c_void_p(0)
+        TOKEN_QUERY = 0x0008
+        if not advapi32.OpenProcessToken(ctypes.c_void_p(process_handle), TOKEN_QUERY, ctypes.byref(token)):
+            return None
+        try:
+            elevation = ctypes.c_ulong(0)
+            ret_len = ctypes.c_ulong(0)
+            TokenElevation = 20
+            ok = advapi32.GetTokenInformation(
+                token,
+                TokenElevation,
+                ctypes.byref(elevation),
+                ctypes.sizeof(elevation),
+                ctypes.byref(ret_len),
+            )
+            if not ok:
+                return None
+            return bool(elevation.value)
+        finally:
+            kernel32.CloseHandle(token)
+    except Exception:
+        return None
+
+
+_SELF_ELEVATED_CACHE: bool | None = None
+
+
+def _is_current_process_elevated() -> bool:
+    global _SELF_ELEVATED_CACHE
+    if _SELF_ELEVATED_CACHE is not None:
+        return _SELF_ELEVATED_CACHE
+    if platform.system() != "Windows":
+        _SELF_ELEVATED_CACHE = False
+        return False
+    try:
+        kernel32 = ctypes.windll.kernel32
+        kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+        res = _is_process_elevated_win32(int(kernel32.GetCurrentProcess()))
+        _SELF_ELEVATED_CACHE = bool(res)
+    except Exception:
+        _SELF_ELEVATED_CACHE = False
+    return _SELF_ELEVATED_CACHE
+
+
+def _is_foreground_window_higher_privilege() -> bool:
+    """Detect whether the active Windows foreground app has higher privileges (UIPI blocks SendInput)."""
+    if platform.system() != "Windows":
+        return False
+    if _is_current_process_elevated():
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return False
+        pid = ctypes.c_ulong(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value == 0 or pid.value == os.getpid():
+            return False
+        kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid.value)
+        if not handle:
+            # ERROR_ACCESS_DENIED (5) indicates a protected / elevated process (e.g. Task Manager / UAC)
+            err = ctypes.windll.kernel32.GetLastError()
+            return err == 5
+        try:
+            elev = _is_process_elevated_win32(int(handle))
+            if elev is None:
+                # OpenProcessToken denied on elevated process
+                return ctypes.windll.kernel32.GetLastError() == 5
+            return bool(elev)
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return False
+
+
+class _CursorGlide:
+    """Moves the real cursor toward the latest hand target at ~144 Hz (used for Paint Draw Mode).
+
+    Sleeps completely idle (0 Hz wakeups) when no Paint glide target is active, and stops cleanly
+    on `close()` so no background thread leaks after app exit.
     """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._wake = threading.Condition(self._lock)
+        self._stop_flag = False
         self._target: tuple[float, float] | None = None
         self._drag = False
         self._cur: tuple[float, float] | None = None
         self._last_update = 0.0
         self._last_px: tuple[int, int] | None = None
-        self._screen = (1920, 1080)
+        self._vrect = (0, 0, 1920, 1080)
         self._thread = threading.Thread(target=self._run, name="CursorGlide", daemon=True)
         self._thread.start()
 
-    def set_screen(self, w: int, h: int) -> None:
-        self._screen = (w, h)
+    def set_screen(self, w: int, h: int, left: int = 0, top: int = 0) -> None:
+        self._vrect = (left, top, max(1, w), max(1, h))
 
     def set_target(self, x: int, y: int, drag: bool) -> None:
-        with self._lock:
+        with self._wake:
             self._target = (float(x), float(y))
             self._drag = drag
             self._last_update = time.perf_counter()
+            self._wake.notify()
+
+    def stop_gliding(self) -> None:
+        with self._wake:
+            self._target = None
+            self._cur = None
+            self._last_px = None
+
+    def close(self) -> None:
+        with self._wake:
+            self._stop_flag = True
+            self._target = None
+            self._cur = None
+            self._last_px = None
+            self._wake.notify_all()
+        if self._thread.is_alive() and self._thread is not threading.current_thread():
+            self._thread.join(timeout=0.5)
 
     def snap(self) -> None:
         """Jump to the target immediately (used right before pen-down / clicks)."""
@@ -170,28 +332,34 @@ class _CursorGlide:
             return
         self._last_px = (x, y)
         if drag:
-            w, h = self._screen
+            vl, vt, vw, vh = self._vrect
+            ax = int((x - vl) * 65535 / max(1, vw - 1))
+            ay = int((y - vt) * 65535 / max(1, vh - 1))
             _win32_mouse_flag(
-                _MOUSEEVENTF_MOVE | _MOUSEEVENTF_ABSOLUTE,
-                int(x * 65535 / max(1, w - 1)),
-                int(y * 65535 / max(1, h - 1)),
+                _MOUSEEVENTF_MOVE | _MOUSEEVENTF_ABSOLUTE | _MOUSEEVENTF_VIRTUALDESK,
+                max(0, min(65535, ax)),
+                max(0, min(65535, ay)),
             )
         else:
             ctypes.windll.user32.SetCursorPos(x, y)
 
     def _run(self) -> None:
-        tau = 0.018
+        tau = 0.007
         last = time.perf_counter()
         while True:
-            time.sleep(1.0 / 144.0)
-            now = time.perf_counter()
-            dt = now - last
-            last = now
-            with self._lock:
-                if self._target is None or now - self._last_update > 0.25:
-                    self._cur = None  # idle: hand control stopped, leave the mouse alone
+            with self._wake:
+                while not self._stop_flag and self._target is None:
+                    self._wake.wait()
+                if self._stop_flag:
+                    return
+                now = time.perf_counter()
+                if now - self._last_update > 0.25:
+                    self._target = None
+                    self._cur = None
                     self._last_px = None
                     continue
+                dt = max(0.001, min(0.05, now - last))
+                last = now
                 if self._cur is None:
                     pt = _POINT()
                     ctypes.windll.user32.GetCursorPos(ctypes.byref(pt))
@@ -201,40 +369,157 @@ class _CursorGlide:
                 cy = self._cur[1] + (self._target[1] - self._cur[1]) * k
                 self._cur = (cx, cy)
                 self._apply(int(round(cx)), int(round(cy)), self._drag)
+            time.sleep(1.0 / 144.0)
 
 
 class SystemExecutor:
     """Executes real mouse, scroll, screenshot, application, and media commands on the computer."""
 
-    def __init__(self) -> None:
+    def __init__(self, mouse_backend=None) -> None:
         self._is_windows = platform.system() == "Windows"
-        self._screen_w, self._screen_h = pyautogui.size()
+        self._mouse_backend = mouse_backend  # Optional mock backend for safe automated testing
+        self._vleft, self._vtop, self._screen_w, self._screen_h = (
+            mouse_backend.virtual_screen_rect() if mouse_backend is not None else _get_virtual_screen_rect()
+        )
+        self._primary_w, self._primary_h = (
+            (self._screen_w, self._screen_h) if mouse_backend is not None else _get_primary_screen_size()
+        )
         self._screenshot_dir = Path.home() / "Pictures" / "GestureVoice Screenshots"
         self._music_triggered = False
         self._pen_down = False
-        self._glide = _CursorGlide() if self._is_windows else None
+        self._dragging = False
+        self._mouse_lock = threading.Lock()
+        self._subpx_x: float | None = None
+        self._subpx_y: float | None = None
+        self._last_applied_xy: tuple[int, int] | None = None
+        self._last_screen_refresh_ts: float = time.perf_counter()
+        self._uipi_cache_ts: float = 0.0
+        self._uipi_blocked: bool = False
+        self._submit_cancel_event = threading.Event()
+        self._glide = _CursorGlide() if (self._is_windows and mouse_backend is None) else None
         if self._glide is not None:
-            self._glide.set_screen(self._screen_w, self._screen_h)
+            self._glide.set_screen(self._screen_w, self._screen_h, self._vleft, self._vtop)
 
     @property
     def pen_down(self) -> bool:
         return self._pen_down
 
+    @property
+    def dragging(self) -> bool:
+        return self._dragging
+
+    @property
+    def primary_screen_size(self) -> tuple[int, int]:
+        return int(self._primary_w), int(self._primary_h)
+
+    def get_virtual_screen_rect(self) -> tuple[int, int, int, int]:
+        return self._vleft, self._vtop, self._screen_w, self._screen_h
+
     def refresh_screen_size(self) -> tuple[int, int]:
-        self._screen_w, self._screen_h = pyautogui.size()
+        if self._mouse_backend is not None:
+            self._vleft, self._vtop, self._screen_w, self._screen_h = self._mouse_backend.virtual_screen_rect()
+            self._primary_w, self._primary_h = self._screen_w, self._screen_h
+        else:
+            self._vleft, self._vtop, self._screen_w, self._screen_h = _get_virtual_screen_rect()
+            self._primary_w, self._primary_h = _get_primary_screen_size()
+        self._last_screen_refresh_ts = time.perf_counter()
         if self._glide is not None:
-            self._glide.set_screen(self._screen_w, self._screen_h)
+            self._glide.set_screen(self._screen_w, self._screen_h, self._vleft, self._vtop)
         return self._screen_w, self._screen_h
+
+    def is_foreground_blocked_by_uipi(self, force: bool = False) -> bool:
+        """Return True if the active foreground app has higher Windows privileges (UIPI blocks SendInput)."""
+        if self._mouse_backend is not None:
+            fn = getattr(self._mouse_backend, "is_foreground_elevated", None)
+            blocked = bool(fn()) if callable(fn) else False
+            self._uipi_blocked = blocked
+            return blocked
+        now = time.perf_counter()
+        if not force and (now - self._uipi_cache_ts) < 0.15:
+            return self._uipi_blocked
+        self._uipi_cache_ts = now
+        self._uipi_blocked = _is_foreground_window_higher_privilege()
+        return self._uipi_blocked
+
+    @property
+    def last_uipi_blocked(self) -> bool:
+        return self._uipi_blocked
+
+    def _get_cursor_pos(self) -> tuple[int, int]:
+        if self._mouse_backend is not None:
+            return self._mouse_backend.get_cursor_pos()
+        if self._is_windows:
+            pt = _POINT()
+            ctypes.windll.user32.GetCursorPos(ctypes.byref(pt))
+            return int(pt.x), int(pt.y)
+        p = pyautogui.position()
+        return int(p.x), int(p.y)
+
+    def _set_cursor_pos(self, x: int, y: int, drag: bool = False) -> None:
+        if self._mouse_backend is not None:
+            self._mouse_backend.set_cursor_pos(x, y, drag=drag)
+            return
+        if self._is_windows:
+            if drag:
+                ax = int((x - self._vleft) * 65535 / max(1, self._screen_w - 1))
+                ay = int((y - self._vtop) * 65535 / max(1, self._screen_h - 1))
+                _win32_mouse_flag(
+                    _MOUSEEVENTF_MOVE | _MOUSEEVENTF_ABSOLUTE | _MOUSEEVENTF_VIRTUALDESK,
+                    max(0, min(65535, ax)),
+                    max(0, min(65535, ay)),
+                )
+            else:
+                ctypes.windll.user32.SetCursorPos(x, y)
+        else:
+            pyautogui.moveTo(x, y, _pause=False)
 
     # ------------------------------------------------------------------
     # Hand Gesture OS Actions
     # ------------------------------------------------------------------
 
+    def move_cursor_by_delta(self, dx_px: float, dy_px: float, drag: bool = False) -> tuple[int, int]:
+        """Move the OS cursor by relative sub-pixel delta across all monitors (touchpad-style)."""
+        with self._mouse_lock:
+            if self._glide is not None:
+                self._glide.stop_gliding()
+            # Keep multi-monitor / mixed-DPI virtual desktop bounds fresh automatically
+            if self._mouse_backend is None and (time.perf_counter() - self._last_screen_refresh_ts) >= 2.5:
+                self._vleft, self._vtop, self._screen_w, self._screen_h = _get_virtual_screen_rect()
+                self._last_screen_refresh_ts = time.perf_counter()
+            cur_x, cur_y = self._get_cursor_pos()
+            # Re-sync accumulator if the user moved the physical mouse externally
+            if (
+                self._subpx_x is None
+                or self._subpx_y is None
+                or self._last_applied_xy is None
+                or abs(cur_x - self._last_applied_xy[0]) > 4
+                or abs(cur_y - self._last_applied_xy[1]) > 4
+            ):
+                self._subpx_x = float(cur_x)
+                self._subpx_y = float(cur_y)
+
+            min_x = self._vleft
+            max_x = self._vleft + self._screen_w - 1
+            min_y = self._vtop
+            max_y = self._vtop + self._screen_h - 1
+
+            self._subpx_x = max(float(min_x), min(float(max_x), self._subpx_x + float(dx_px)))
+            self._subpx_y = max(float(min_y), min(float(max_y), self._subpx_y + float(dy_px)))
+
+            tx = int(round(self._subpx_x))
+            ty = int(round(self._subpx_y))
+            if (tx, ty) != self._last_applied_xy:
+                self._set_cursor_pos(tx, ty, drag=drag or self._dragging)
+                self._last_applied_xy = (tx, ty)
+            return tx, ty
+
     def move_cursor_normalized(self, nx: float, ny: float) -> tuple[int, int]:
-        """Move the OS mouse cursor to normalized screen coordinates (0..1, 0..1)."""
-        x = max(1, min(self._screen_w - 2, int(nx * self._screen_w)))
-        y = max(1, min(self._screen_h - 2, int(ny * self._screen_h)))
-        if self._glide is not None:
+        """Move the OS mouse cursor to normalized virtual-screen coordinates (0..1, 0..1)."""
+        x = max(self._vleft, min(self._vleft + self._screen_w - 1, self._vleft + int(nx * self._screen_w)))
+        y = max(self._vtop, min(self._vtop + self._screen_h - 1, self._vtop + int(ny * self._screen_h)))
+        if self._mouse_backend is not None:
+            self._mouse_backend.set_cursor_pos(x, y, drag=False)
+        elif self._glide is not None:
             self._glide.set_target(x, y, drag=False)
         else:
             pyautogui.moveTo(x, y, _pause=False)
@@ -242,11 +527,16 @@ class SystemExecutor:
 
     def click_mouse(self) -> str:
         """Perform a crisp native left click (works reliably on Desktop & File Explorer)."""
+        if self.is_foreground_blocked_by_uipi(force=True):
+            return UIPI_BLOCKED_MESSAGE
+        if self._mouse_backend is not None:
+            self._mouse_backend.left_click()
+            return "Left mouse click executed"
         if self._glide is not None:
             self._glide.snap()
         if self._is_windows:
             _win32_mouse_flag(_MOUSEEVENTF_LEFTDOWN)
-            time.sleep(0.035)
+            time.sleep(0.018)
             _win32_mouse_flag(_MOUSEEVENTF_LEFTUP)
         else:
             pyautogui.click(_pause=False)
@@ -254,36 +544,135 @@ class SystemExecutor:
 
     def double_click_mouse(self) -> str:
         """Perform a clean native double-click to open Desktop icons & File Explorer folders."""
+        if self.is_foreground_blocked_by_uipi(force=True):
+            return UIPI_BLOCKED_MESSAGE
+        if self._mouse_backend is not None:
+            self._mouse_backend.double_click()
+            return "Double-click executed (open folder / item)"
         if self._glide is not None:
             self._glide.snap()
         if self._is_windows:
             for idx in range(2):
                 _win32_mouse_flag(_MOUSEEVENTF_LEFTDOWN)
-                time.sleep(0.03)
+                time.sleep(0.018)
                 _win32_mouse_flag(_MOUSEEVENTF_LEFTUP)
                 if idx == 0:
-                    time.sleep(0.075)
+                    time.sleep(0.055)
         else:
             pyautogui.doubleClick(_pause=False)
         return "Double-click executed (open folder / item)"
+
+    def right_click_mouse(self) -> str:
+        """Perform a crisp native right-click (context menu)."""
+        if self.is_foreground_blocked_by_uipi(force=True):
+            return UIPI_BLOCKED_MESSAGE
+        if self._mouse_backend is not None:
+            self._mouse_backend.right_click()
+            return "Right-click executed"
+        if self._glide is not None:
+            self._glide.snap()
+        if self._is_windows:
+            _win32_mouse_flag(_MOUSEEVENTF_RIGHTDOWN)
+            time.sleep(0.018)
+            _win32_mouse_flag(_MOUSEEVENTF_RIGHTUP)
+        else:
+            pyautogui.rightClick(_pause=False)
+        return "Right-click executed"
+
+    def mouse_down_left(self) -> str:
+        """Press and hold the left mouse button for drag operations."""
+        if self.is_foreground_blocked_by_uipi(force=True):
+            return UIPI_BLOCKED_MESSAGE
+        with self._mouse_lock:
+            if self._dragging:
+                return ""
+            self._dragging = True
+            if self._mouse_backend is not None:
+                self._mouse_backend.left_down()
+            elif self._is_windows:
+                _win32_mouse_flag(_MOUSEEVENTF_LEFTDOWN)
+            else:
+                pyautogui.mouseDown(_pause=False)
+        return "Drag started"
+
+    def mouse_up_left(self) -> str:
+        """Release the left mouse button to finish a drag / drop."""
+        with self._mouse_lock:
+            if not self._dragging:
+                return ""
+            self._dragging = False
+            if self._mouse_backend is not None:
+                self._mouse_backend.left_up()
+            elif self._is_windows:
+                _win32_mouse_flag(_MOUSEEVENTF_LEFTUP)
+            else:
+                pyautogui.mouseUp(_pause=False)
+        return "Dropped"
+
+    def release_all_mouse_buttons(self) -> None:
+        """Safety release: guarantees no mouse button or Paint pen can ever remain stuck down."""
+        self.mouse_up_left()
+        self.pen_release()
+        if self._glide is not None:
+            self._glide.stop_gliding()
+
+    def release_all_inputs(self) -> None:
+        """Emergency release: release mouse buttons, held modifier keys, and cancel pending submit timers."""
+        self._submit_cancel_event.set()
+        self.release_all_mouse_buttons()
+        if self._mouse_backend is not None:
+            fn = getattr(self._mouse_backend, "release_modifier_keys", None)
+            if callable(fn):
+                fn()
+            return
+        if self._is_windows:
+            user32 = ctypes.windll.user32
+            # Release only modifiers currently reported down so we never inject stray key-up events
+            for vk in (0x10, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5):
+                try:
+                    if user32.GetAsyncKeyState(vk) & 0x8000:
+                        user32.keybd_event(vk, 0, _KEYEVENTF_KEYUP, 0)
+                except Exception:
+                    pass
+
+    def close(self) -> None:
+        """Release all inputs and cleanly terminate the background _CursorGlide helper thread."""
+        self.release_all_inputs()
+        if self._glide is not None:
+            self._glide.close()
+
+    def scroll_smooth(self, wheel_units: int) -> str:
+        """Smooth high-resolution vertical scroll (120 units = 1 standard wheel notch)."""
+        if wheel_units == 0:
+            return ""
+        if self.is_foreground_blocked_by_uipi():
+            return UIPI_BLOCKED_MESSAGE
+        if self._mouse_backend is not None:
+            self._mouse_backend.scroll(int(wheel_units))
+        elif self._is_windows:
+            _win32_mouse_flag(_MOUSEEVENTF_WHEEL, data=int(wheel_units))
+        else:
+            pyautogui.scroll(int(wheel_units), _pause=False)
+        return "Scrolled up" if wheel_units > 0 else "Scrolled down"
 
     def scroll(self, ticks: int) -> str:
         """Scroll vertically. Positive ticks = scroll up, negative = scroll down."""
         if ticks == 0:
             return ""
-        # Windows scroll wheel unit is 120 per notch
-        pyautogui.scroll(int(ticks * 90), _pause=False)
-        return "Scrolled up" if ticks > 0 else "Scrolled down"
+        return self.scroll_smooth(int(ticks * 90))
 
     def hscroll(self, ticks: int) -> str:
         """Scroll horizontally. Positive ticks = scroll right, negative = scroll left."""
         if ticks == 0:
             return ""
-        if self._is_windows:
+        units = int(ticks * 90)
+        if self._mouse_backend is not None:
+            self._mouse_backend.hscroll(units)
+        elif self._is_windows:
             # pyautogui.hscroll falls back to vertical scrolling on Windows, so use native HWHEEL
-            _win32_mouse_flag(_MOUSEEVENTF_HWHEEL, data=int(ticks * 90))
+            _win32_mouse_flag(_MOUSEEVENTF_HWHEEL, data=units)
         else:
-            pyautogui.hscroll(int(ticks * 90), _pause=False)
+            pyautogui.hscroll(units, _pause=False)
         return "Scrolled right" if ticks > 0 else "Scrolled left"
 
     # ------------------------------------------------------------------
@@ -292,9 +681,11 @@ class SystemExecutor:
 
     def drag_cursor_normalized(self, nx: float, ny: float) -> tuple[int, int]:
         """Move the cursor with a real mouse-move input event so held-button drags paint strokes."""
-        x = max(1, min(self._screen_w - 2, int(nx * self._screen_w)))
-        y = max(1, min(self._screen_h - 2, int(ny * self._screen_h)))
-        if self._glide is not None:
+        x = max(self._vleft, min(self._vleft + self._screen_w - 1, self._vleft + int(nx * self._screen_w)))
+        y = max(self._vtop, min(self._vtop + self._screen_h - 1, self._vtop + int(ny * self._screen_h)))
+        if self._mouse_backend is not None:
+            self._mouse_backend.set_cursor_pos(x, y, drag=True)
+        elif self._glide is not None:
             self._glide.set_target(x, y, drag=True)
         else:
             pyautogui.moveTo(x, y, _pause=False)
@@ -304,6 +695,9 @@ class SystemExecutor:
         if self._pen_down:
             return ""
         self._pen_down = True
+        if self._mouse_backend is not None:
+            self._mouse_backend.left_down()
+            return "Pen down (drawing)"
         if self._glide is not None:
             self._glide.snap()  # press exactly where the pen is, no stroke tail
         if self._is_windows:
@@ -316,6 +710,9 @@ class SystemExecutor:
         if not self._pen_down:
             return ""
         self._pen_down = False
+        if self._mouse_backend is not None:
+            self._mouse_backend.left_up()
+            return "Pen up"
         if self._is_windows:
             _win32_mouse_flag(_MOUSEEVENTF_LEFTUP)
         else:
@@ -396,6 +793,7 @@ class SystemExecutor:
             webbrowser.open(url, new=2)
             where = "in default browser"
         if submit_when_title and self._is_windows:
+            self._submit_cancel_event.clear()
             threading.Thread(
                 target=self._submit_when_ready, args=(submit_when_title.lower(),), daemon=True
             ).start()
@@ -404,13 +802,15 @@ class SystemExecutor:
     def _submit_when_ready(self, title_part: str, timeout: float = 15.0) -> None:
         deadline = time.perf_counter() + timeout
         while time.perf_counter() < deadline:
-            time.sleep(0.5)
+            if self._submit_cancel_event.wait(timeout=0.5):
+                return
             try:
                 title, _ = _foreground_window_info()
             except Exception:
                 return
             if title_part in title.lower():
-                time.sleep(2.5)  # let the chat composer finish loading and pre-fill the question
+                if self._submit_cancel_event.wait(timeout=2.5):
+                    return
                 try:
                     title, _ = _foreground_window_info()
                 except Exception:
@@ -635,17 +1035,95 @@ class SystemExecutor:
 
         return "Could not locate Google Chrome"
 
+    def _win32_capture_screen(self, out_path: Path) -> bool:
+        """Native Win32 BitBlt capture (with CAPTUREBLT) as a reliable Windows 11 fallback."""
+        if not self._is_windows:
+            return False
+        from PIL import Image
+
+        user32 = ctypes.windll.user32
+        gdi32 = ctypes.windll.gdi32
+
+        left = user32.GetSystemMetrics(76)
+        top = user32.GetSystemMetrics(77)
+        width = user32.GetSystemMetrics(78) or user32.GetSystemMetrics(0)
+        height = user32.GetSystemMetrics(79) or user32.GetSystemMetrics(1)
+        if width <= 0 or height <= 0:
+            return False
+
+        hdc_screen = user32.GetDC(0)
+        if not hdc_screen:
+            return False
+        hdc_mem = gdi32.CreateCompatibleDC(hdc_screen)
+        hbm = gdi32.CreateCompatibleBitmap(hdc_screen, width, height)
+        if not hdc_mem or not hbm:
+            if hbm:
+                gdi32.DeleteObject(hbm)
+            if hdc_mem:
+                gdi32.DeleteDC(hdc_mem)
+            user32.ReleaseDC(0, hdc_screen)
+            return False
+
+        old = gdi32.SelectObject(hdc_mem, hbm)
+        try:
+            if not gdi32.BitBlt(hdc_mem, 0, 0, width, height, hdc_screen, left, top, 0x00CC0020 | 0x40000000):
+                return False
+
+            class _BITMAPINFOHEADER(ctypes.Structure):
+                _fields_ = [
+                    ("biSize", ctypes.c_uint32),
+                    ("biWidth", ctypes.c_int32),
+                    ("biHeight", ctypes.c_int32),
+                    ("biPlanes", ctypes.c_uint16),
+                    ("biBitCount", ctypes.c_uint16),
+                    ("biCompression", ctypes.c_uint32),
+                    ("biSizeImage", ctypes.c_uint32),
+                    ("biXPelsPerMeter", ctypes.c_int32),
+                    ("biYPelsPerMeter", ctypes.c_int32),
+                    ("biClrUsed", ctypes.c_uint32),
+                    ("biClrImportant", ctypes.c_uint32),
+                ]
+
+            bmi = _BITMAPINFOHEADER()
+            bmi.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+            bmi.biWidth = width
+            bmi.biHeight = -height
+            bmi.biPlanes = 1
+            bmi.biBitCount = 32
+            bmi.biCompression = 0
+
+            buf = ctypes.create_string_buffer(width * height * 4)
+            if not gdi32.GetDIBits(hdc_mem, hbm, 0, height, buf, ctypes.byref(bmi), 0):
+                return False
+            img = Image.frombuffer("RGB", (width, height), buf.raw, "raw", "BGRX", 0, 1)
+            img.save(str(out_path), "PNG")
+            return True
+        except Exception:
+            return False
+        finally:
+            gdi32.SelectObject(hdc_mem, old)
+            gdi32.DeleteObject(hbm)
+            gdi32.DeleteDC(hdc_mem)
+            user32.ReleaseDC(0, hdc_screen)
+
     def take_screenshot(self) -> str:
         """Capture the full screen and save a timestamped PNG into Pictures/GestureVoice Screenshots."""
         self._screenshot_dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         out_path = self._screenshot_dir / f"GestureVoice_{stamp}.png"
-        try:
-            img = ImageGrab.grab(all_screens=True)
-            img.save(str(out_path))
+
+        for grab_kwargs in ({"all_screens": True}, {}):
+            try:
+                img = ImageGrab.grab(**grab_kwargs)
+                img.save(str(out_path))
+                return f"Saved screenshot → {out_path.name}"
+            except Exception:
+                continue
+
+        if self._win32_capture_screen(out_path):
             return f"Saved screenshot → {out_path.name}"
-        except OSError:
-            # Fallback to Qt screen grab if Win32 BitBlt is unavailable (e.g. UAC / locked desktop)
+
+        try:
             from PySide6.QtGui import QGuiApplication
 
             screen = QGuiApplication.primaryScreen()
@@ -653,7 +1131,9 @@ class SystemExecutor:
                 pixmap = screen.grabWindow(0)
                 if not pixmap.isNull() and pixmap.save(str(out_path), "PNG"):
                     return f"Saved screenshot → {out_path.name}"
-            return "Screenshot unavailable (desktop session inactive)"
+        except Exception:
+            pass
+        return "Screenshot unavailable (desktop session inactive)"
 
     def play_music(self) -> str:
         """Open a music player (Spotify / Media Player) or trigger system Play/Pause media key."""
@@ -681,11 +1161,12 @@ class SystemExecutor:
 
     def stop_operation(self) -> str:
         """Stop active media playback if triggered and release any held mouse buttons."""
-        self.pen_release()
-        try:
-            pyautogui.mouseUp(_pause=False)
-        except Exception:
-            pass
+        self.release_all_mouse_buttons()
+        if self._mouse_backend is None:
+            try:
+                pyautogui.mouseUp(_pause=False)
+            except Exception:
+                pass
         if self._music_triggered and self._is_windows:
             self._tap_vk(_VK_MEDIA_STOP)
             self._music_triggered = False

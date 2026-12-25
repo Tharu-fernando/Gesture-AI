@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QPoint, QRectF, Qt
-from PySide6.QtGui import QAction, QColor, QFont, QImage, QMouseEvent, QPainter
+from PySide6.QtCore import QPoint, QRectF, Qt, Signal
+from PySide6.QtGui import QAction, QCloseEvent, QColor, QFont, QImage, QMouseEvent, QPainter
 from PySide6.QtWidgets import QMenu, QWidget
 
 from gesturevoice.state import AppController
@@ -18,10 +18,15 @@ class StreamPopoutWindow(QWidget):
     Double-click toggles borderless mode; right-click opens quick controls.
     """
 
+    closed = Signal()
+
     def __init__(self, controller: AppController, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.controller = controller
         self._frame: QImage | None = None
+        self._offline_message: str = (
+            "Waiting for GestureVoice camera feed...\n(Right-click for options • Double-click for borderless)"
+        )
         self._borderless: bool = False
         self._always_on_top: bool = False
         self._drag_offset: QPoint | None = None
@@ -34,6 +39,12 @@ class StreamPopoutWindow(QWidget):
 
     def set_frame(self, image: QImage) -> None:
         self._frame = image
+        if self.isVisible():
+            self.update()
+
+    def set_offline(self, message: str = "Camera offline — waiting to reconnect...") -> None:
+        self._frame = None
+        self._offline_message = f"{message}\n(Right-click for options • Double-click for borderless)"
         if self.isVisible():
             self.update()
 
@@ -55,7 +66,7 @@ class StreamPopoutWindow(QWidget):
             painter.drawText(
                 rect,
                 Qt.AlignmentFlag.AlignCenter,
-                "Waiting for GestureVoice camera feed...\n(Right-click for options • Double-click for borderless)",
+                self._offline_message,
             )
         painter.end()
 
@@ -78,18 +89,24 @@ class StreamPopoutWindow(QWidget):
         self._always_on_top = not self._always_on_top
         self._apply_window_flags()
 
-    def _open_context_menu(self, pos: QPoint) -> None:
+    def build_context_menu(self) -> QMenu:
+        """Build the right-click quick control menu (also reusable in automated UI tests)."""
         menu = QMenu(self)
 
-        act_bg = QAction("Capture Empty Background (3s)", self)
+        act_bg = QAction("Capture Background", self)
         act_bg.triggered.connect(lambda: self.controller.request_background_capture(3.0))
         menu.addAction(act_bg)
 
-        act_inv = QAction(
-            "Disable Invisible Mode" if self.controller.invisible else "Enable Invisible Mode", self
-        )
-        act_inv.triggered.connect(lambda: self.controller.toggle_invisibility(source="Stream Window"))
-        menu.addAction(act_inv)
+        act_inv_on = QAction("Invisible Mode", self)
+        act_inv_on.setCheckable(True)
+        act_inv_on.setChecked(self.controller.invisible)
+        act_inv_on.triggered.connect(lambda: self.controller.set_invisible(True, source="Stream Window"))
+        menu.addAction(act_inv_on)
+
+        act_inv_off = QAction("Become Visible / Reappear", self)
+        act_inv_off.setEnabled(self.controller.invisible)
+        act_inv_off.triggered.connect(lambda: self.controller.set_invisible(False, source="Stream Window"))
+        menu.addAction(act_inv_off)
 
         menu.addSeparator()
 
@@ -109,8 +126,15 @@ class StreamPopoutWindow(QWidget):
         act_close = QAction("Close Stream Window", self)
         act_close.triggered.connect(self.close)
         menu.addAction(act_close)
+        return menu
 
+    def _open_context_menu(self, pos: QPoint) -> None:
+        menu = self.build_context_menu()
         menu.exec(self.mapToGlobal(pos))
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        self.closed.emit()
+        super().closeEvent(event)
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:

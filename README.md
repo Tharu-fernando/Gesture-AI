@@ -1,85 +1,61 @@
-# GestureVoice — AI-Based Hands-Free Computer Control System
+# GestureVoice — Hands-Free Computer Control & AI Webcam Studio (Windows)
 
-A full-stack Python desktop application built with **PySide6**, **OpenCV**, **MediaPipe**, **SpeechRecognition / Windows SAPI**, **sounddevice**, and **PyAutoGUI** that lets you control your computer using **hand gestures** and **voice commands** working together.
+A Windows desktop application built with **Python 3.12**, **PySide6**, **OpenCV**, **MediaPipe**, **Vosk**, and **sounddevice** for hands-free mouse control, private offline voice commands, AI background replacement, and OBS Virtual Camera streaming.
 
-## Features
+## Privacy First (Default Behaviour)
+- **Offline Speech Recognition by Default:** Speech runs **100% locally on your PC** using bundled **Vosk** (`vosk-model-small-en-us-0.15`). No microphone audio leaves your computer unless you explicitly enable optional online backup and enter your own API key (stored in **Windows Credential Manager**, never in plain text or logs).
+- **Push-to-Talk by Default:** Voice is **not** always listening on a fresh install. Hold **`Ctrl+Alt+Space`** (or the on-screen button) to speak, or switch to offline **Wake Word** (`"Hey GestureVoice"`) in Settings.
+- **Fail-Closed Background Privacy:** If AI background segmentation fails, GestureVoice shows only your chosen background or a privacy fallback — never your unmasked real room.
+- **Privacy-Safe Logs:** Rotating diagnostic logs are stored in `%APPDATA%\GestureVoice\logs` and never log speech transcripts, typed text, or API keys.
 
-| Your Action | System Response |
+## Hand Gestures (Touchpad-Style Relative Control)
+| Hand Gesture | Action |
 |---|---|
-| **Show your index finger** | Smoothly moves the mouse cursor across your screen |
-| **Pinch thumb & index finger** | Performs a left mouse click (debounced) |
-| **Move two fingers upward** | Scrolls up (and downward to scroll down) |
-| **Show an open palm (hold ~0.5s)** | Safely pauses or resumes gesture control |
-| **Say "Open Chrome"** | Launches Google Chrome |
-| **Say "Take a screenshot"** | Captures the desktop to `~/Pictures/GestureVoice Screenshots/` |
-| **Say "Play music"** | Opens Spotify / Windows Media Player & toggles playback |
-| **Say "Stop"** | Stops the current operation / pauses media playback |
-| **Slide two fingers left / right** | Scrolls sideways (the first movement locks up/down vs left/right) |
-| **Say "Search for …"** | Web search in your browser, e.g. "Search YouTube for lo-fi music", "Google weather tomorrow" |
-| **Say "Open YouTube" / "Go to …"** | Opens a website (YouTube, Gmail, GitHub, Wikipedia, … or any spoken domain) |
-| **Say "Go back" / "New tab" / "Refresh" / "Scroll down"** | Browses the active browser window |
-| **Say "Tell me today's weather using ChatGPT"** | Opens ChatGPT with that question and submits it (also "Ask ChatGPT …", "Ask Claude …", "… with Perplexity", "Ask AI …") |
-| **Spoken answers** | AI questions are also answered by Claude (with live web search) and read aloud by the Windows voice. Say "Stop" to interrupt. Set up in **Settings → Web Search & Browsing**: paste an Anthropic API key (stored only in `%APPDATA%\GestureVoice`) or set `ANTHROPIC_API_KEY`; add your city for weather. Usage is billed to that key. |
-| **Say "Open Paint"** | Opens MS Paint; Draw Mode gestures switch on while Paint is the active window |
-| **Say "Open <any app>"** | Launches any installed app found in your Start menu ("Open Spotify", "Open Word", "Open Calculator", "Open Settings"), no mapping needed |
-| **Say anything else** | Phrases that aren't a command ("Today's weather", "Cricket score", "Who won the World Cup") open a live Google search in Chrome. Questions are also answered aloud when an Anthropic API key is set. Turn off in **Settings → Web Search & Browsing** if background talk opens tabs. |
+| **Index Finger** | Moves the mouse cursor smoothly across all monitors (slow = precise, fast = crosses screen) |
+| **Fist (Clutch)** | Freezes cursor so you can reposition your hand with zero jump |
+| **Thumb + Index Pinch** | Left click; two quick pinches = double-click; pinch, hold & move = drag & drop |
+| **Thumb + Middle Pinch** | Right-click (context menu) |
+| **Two Fingers Up / Down / Sideways** | Smooth vertical or horizontal scroll (locks axis, never clicks) |
+| **Open Palm (hold ~0.5 s)** | Safely pauses or resumes hand control (with visual progress ring) |
+| **Both Hands Raised** | Toggles Invisibility Cloak reappear |
 
-### Draw Mode (MS Paint)
+### Paint Draw Mode (MS Paint)
+Activates automatically while MS Paint is focused (*Settings → Paint Draw Mode*): point to hover, pinch & hold to draw, hold 3 fingers (~0.4 s) to Undo (`Ctrl+Z`), open palm to pause/lift pen.
 
-Active automatically while Paint is the foreground window (Settings → Paint Draw Mode: Auto / Always on / Off).
+## Mini Floating HUD & Safety Controls
+- **Non-focus-stealing compact pill** that stays on top without taking keyboard focus from Chrome, Word, PowerPoint, or Zoom.
+- **Expandable (`▾`)**, **draggable** (position saved and clamped to visible screens), and **fades when your cursor passes nearby** while keeping **Pause** and **Stop** clear and usable.
+- **Global Emergency Stop (`Ctrl+Alt+X` by default, configurable):** Works while *any* app is focused — immediately releases all held mouse buttons and **pauses** hand control until you explicitly resume.
+- **System Tray Icon:** Always available with **Show Dashboard**, **Show HUD**, **Pause / Resume**, and **Exit** so the app never runs without visible controls.
+- **1-Click `OS Control: LIVE / PREVIEW`** switch in the top bar for safe testing.
 
-| Gesture | Action |
-|---|---|
-| Point (index finger) | Move the pen without drawing |
-| Pinch thumb + index **and hold** while moving | Draw (pen down) — open your fingers to lift the pen |
-| Hold three fingers up (~0.4 s) | Undo last stroke (Ctrl+Z) |
-| Two fingers | Scroll / pan the canvas |
-| Open palm (hold) | Pause / resume (also lifts the pen) |
+## Voice Commands (Offline Vosk)
+- **System & Apps:** `"Open Chrome"`, `"Open <any installed app>"`, `"Take a screenshot"`, `"Play music"`, `"Volume up / down"`, `"Mute"`, `"Stop"`.
+- **Browser & Editing:** `"Go back"`, `"New tab"`, `"Refresh"`, `"Scroll down"`, `"Undo"`, `"Redo"`, `"Search for …"`.
+- **Webcam & Studio:** `"Capture background"`, `"Invisible mode"`, `"Reappear"`, `"Blur background"`, `"Remove background"`, `"Reset background"`, `"Start virtual camera"`, `"Open stream window"`, `"Enable Auto Framing"`.
 
-Voice in Paint: "Undo", "Redo", "Bigger brush", "Smaller brush", "Save drawing".
+## AI Webcam Studio & Audio
+- **AI Background Studio:** Background Blur (Low/Medium/Strong), Custom Image (JPG/PNG/WEBP), Custom Looping Video (MP4/MOV), Remove Background (RGBA + solid fallback), **Natural Match** linear-light balancing with light/medium/dark skin protection, **Before / After** preview, and automatic slow-PC quality scaling.
+- **AI Auto Framing:** Single Person, Group, Smart Auto, and Manual framing modes (applied before custom backgrounds so custom images stay still).
+- **Empty Background Capture & Invisibility Cloak:** 3-2-1 empty-room capture + smooth vanish/reappear.
+- **Virtual Camera & Clean Stream Pop-Out:** Streams clean 720p video (zero HUD overlays, right-way-round text/person) to Discord, Zoom, Google Meet, Microsoft Teams, and OBS Studio via **OBS Virtual Camera** (requires free OBS Studio installed once; OBS does not need to stay open).
+- **Real-Time Audio Enhancement & Virtual Microphone:** Background noise suppression, keyboard click reduction, voice clarity, and optional routing to **VB-CABLE** (`CABLE Input` → `CABLE Output`).
 
-### Small / Far-Away Hands
+## Quick Start (Windows, Python 3.12 Required)
+1. Install **Python 3.12** from [python.org](https://www.python.org/downloads/release/python-31210/) (check *"Add python.exe to PATH"*).
+2. Double-click **`run_gesturevoice.bat`** (automatically creates `.venv` with Python 3.12, installs `requirements.txt`, verifies imports, and launches GestureVoice).
 
-**Settings → Small Hands → Small-Hand Boost** (on by default) re-runs MediaPipe detection on a zoomed crop
-whenever the full frame finds no hand, so children's hands or users sitting far from the webcam are tracked.
-
-### Architecture Highlights
-
-- **Dual-Engine Vision Hand Tracking** ([gesture_engine.py](gesturevoice/services/gesture_engine.py)):
-  - **Built-in OpenCV Local Hand Tracker**: Works immediately out-of-the-box with zero external downloads, rendering live hand contour & fingertip overlays.
-  - **MediaPipe 21-Point HandLandmarker AI**: Automatically activates if `gesturevoice/assets/hand_landmarker.task` is present (or selected in **Settings → MediaPipe Model → Browse .task...**), rendering the full 21-point hand skeleton.
-- **Dual-Engine Voice Command Listener** ([voice_worker.py](gesturevoice/services/voice_worker.py)):
-  - Captures real-time 16 kHz microphone audio via `sounddevice` with live waveform visualization and adaptive Voice Activity Detection (VAD).
-  - Runs **Offline Windows SAPI** (`Microsoft Speech Recognizer` loaded with your exact GestureVoice command grammar) with automatic fallback to **Google Speech Recognition**.
-- **Real OS Automation Executor** ([system_executor.py](gesturevoice/services/system_executor.py)):
-  - Executes low-latency cursor movement, clicks, scrolling, Chrome launch, PNG screenshots, media controls, and common custom app/volume voice commands.
-  - Includes a 1-click **`OS Control: LIVE / PREVIEW`** safety switch in the top bar and an **`Esc`** emergency stop shortcut.
-- **Full Control Dashboard + Mini Floating HUD**:
-  - Switch seamlessly between the full dashboard and a draggable, translucent, always-on-top Mini HUD pill.
-
-## Quick Start
-
-Requires **Python 3.12** (MediaPipe does not yet support every newer Python release) on Windows.
-
-From the project folder:
-
+Or from PowerShell:
 ```powershell
-# 1. Create a virtual environment (use the full path to python.exe if it isn't on PATH)
-python -m venv .venv
-
-# 2. Install dependencies
-.\.venv\Scripts\python.exe -m pip install --upgrade pip
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-
-# 3. Run
 .\.venv\Scripts\python.exe main.py
 ```
+For reproducible exact versions, install from `requirements.lock.txt`:
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements.lock.txt
+```
 
-After the first setup, only step 3 is needed.
-
-## Optional: Upgrade to MediaPipe 21-Point Neural Hand Tracking
-
-Download Google's official `hand_landmarker.task` model from:
-`https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task`
-
-Save it to `gesturevoice/assets/hand_landmarker.task` (or select it via **Settings & Calibration → MediaPipe Model → Browse .task...**). GestureVoice will immediately switch to 21-point MediaPipe neural tracking!
+## Known Limits & Troubleshooting
+- **Elevated Windows Apps (Task Manager, UAC, Admin PowerShell):** Windows User Interface Privilege Isolation (UIPI) blocks standard apps from sending simulated mouse clicks to elevated windows. GestureVoice detects this and displays **`"Windows does not allow control of this app"`** rather than faking success. (GestureVoice intentionally does not run as Administrator.)
+- **Camera In Use / Not Opening:** Close other apps using your physical webcam, or switch Discord/Zoom to **`OBS Virtual Camera`** so GestureVoice owns the physical camera and shares the processed feed.
+- **Missing Models / First-Run Check:** On startup, GestureVoice checks your webcam, microphone, `gesturevoice/assets/hand_landmarker.task`, and `gesturevoice/assets/vosk-model-small-en-us-0.15/` and explains how to fix any missing component.
+- **Startup Errors & Logs:** If GestureVoice cannot start, it displays a readable error dialog and saves logs to `%APPDATA%\GestureVoice\logs\gesturevoice.log`. Run `run_gesturevoice.bat --console` to inspect live console output.
