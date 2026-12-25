@@ -1647,20 +1647,9 @@ class AppController(QObject):
             self._command_count += 1
 
         if matched_mapping.id == "v_stop":
-            self._cancel_speech()
-            self._last_gesture = "Stopped"
-            msg = self.executor.stop_operation() if self._os_control_enabled else "[Preview] Stopped current operation"
+            self.stop_all_operations()
+            msg = "Stopped operations — gestures & voice paused until resumed"
             self.voice_command_detected.emit(cleaned, msg, confidence)
-            self.system_stopped.emit()
-            self.log_event(
-                ActivityEvent.create(
-                    modality="voice",
-                    trigger=f'"{cleaned}"',
-                    action=msg,
-                    confidence=confidence,
-                    status="stopped",
-                )
-            )
             return
 
         if matched_mapping.id == "v_screenshot":

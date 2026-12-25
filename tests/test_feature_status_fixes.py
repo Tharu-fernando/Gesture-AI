@@ -93,6 +93,28 @@ class TestFeatureStatusFixes(unittest.TestCase):
                 view.close()
                 ctrl.shutdown()
 
+    def test_02_critical_voice_stop_halts_gestures_voice_and_releases_inputs(self) -> None:
+        """Critical F085: Saying 'Stop' must release mouse/modifiers and pause gestures + mute voice like Stop button."""
+        with tempfile.TemporaryDirectory() as td:
+            mock = _MockMouseBackend()
+            ctrl = AppController(settings_path=Path(td) / "settings.json")
+            ctrl.executor = SystemExecutor(mouse_backend=mock)
+            ctrl.set_os_control_enabled(True)
+            try:
+                ctrl.executor.mouse_down_left()
+                self.assertTrue(mock.mouse_is_down)
+                self.assertFalse(ctrl.gesture_paused)
+                self.assertTrue(ctrl.voice_enabled)
+
+                ctrl.trigger_voice_command("Stop", confidence=0.98)
+
+                self.assertFalse(mock.mouse_is_down, "Voice 'Stop' must release held mouse button")
+                self.assertGreaterEqual(mock.released_modifiers, 1, "Voice 'Stop' must release held modifier keys")
+                self.assertTrue(ctrl.gesture_paused, "Voice 'Stop' must pause hand gestures until resumed")
+                self.assertFalse(ctrl.voice_enabled, "Voice 'Stop' must mute voice until resumed")
+            finally:
+                ctrl.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
