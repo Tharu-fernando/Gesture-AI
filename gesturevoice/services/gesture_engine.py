@@ -1280,7 +1280,12 @@ class GestureEngine:
     # ------------------------------------------------------------------
 
     def _process_opencv(self, rgb_frame: np.ndarray) -> HandTrackingResult:
-        res = HandTrackingResult(engine_name=self.engine_name, draw_mode=self._draw_mode)
+        too_dark = bool(rgb_frame.size > 0 and float(rgb_frame[::8, ::8].mean()) < 38.0)
+        res = HandTrackingResult(
+            engine_name=self.engine_name,
+            draw_mode=self._draw_mode,
+            frame_too_dark=too_dark,
+        )
         h, w = rgb_frame.shape[:2]
         if h < 40 or w < 40:
             return res
