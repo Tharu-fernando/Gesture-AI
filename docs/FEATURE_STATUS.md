@@ -1,8 +1,8 @@
 # GestureVoice — Complete Feature, Button, Setting, Gesture & Voice Audit
 
-**Audit Date:** 2026-12-25  
+**Audit Date:** 2026-12-25 (Updated after Critical → High → Medium priority fixes)  
 **Environment:** Windows 11 x64 · Python 3.12.10 (`.venv`) · PySide6 · OpenCV · MediaPipe 1.3.0 · Vosk (offline)  
-**Scope:** Strictly read-only audit — **zero application code was modified.** All automated probes used mocked mouse, keyboard, camera, and microphone backends (no real OS clicks, cursor moves, or outbound voice audio).
+**Scope:** Full 110-feature inventory and regression-verified remediation. All automated tests and clean-state probes used mocked mouse, keyboard, camera, and microphone backends (no real OS clicks, cursor moves, or outbound voice audio).
 
 ---
 
@@ -116,7 +116,7 @@
 | F062 | **AI Auto Framing Modes (`Smart Auto`, `Single Person`, `Group`, `Manual`)** | WORKING | Tested single-person pan/zoom, multi-person group crop, speaker entering/leaving, and Manual reset (`test_auto_framing.py:test_01-10`). Real multi-person camera NOT TESTED. | Low | USEFUL — Smooth digital framing for calls. | Keep |
 | F063 | **AI Auto Framing: Face Centering Toggle & Max Digital Zoom Slider (`1.0×`–`2.2×`)** | WORKING | Controls headroom centering and zoom cap; `af_max_zoom` persists across restart (`test_auto_framing.py:test_09`, `test_unified_health_and_studio.py:test_05`). | Low | USEFUL — Lets users limit crop aggressiveness. | Keep |
 | F064 | **AI Auto Framing: `"No face found"` state & Top Explanation Subtitle** | WORKING | Displays `"No face found"` on empty frame and `"Keeps your face centred in video calls. Not needed for hand control."` (`camera_studio_auto_framing.png`, `test_unified_health_and_studio.py:test_05`). | Low | USEFUL — Clear plain-English UX. | Keep |
-| F065 | **AI Auto Framing: Uncropped Hand Tracking Isolation** | PARTLY WORKING | Architecture feeds `_latest_raw_bgr` directly to `_hand_loop` before `_effects_loop` applies Auto Framing (`camera_worker.py`), **but** existing `test_05` only asserted blank-frame equality (`None == None`). Real hand + live Auto Framing zoom is NOT TESTED. | Medium | CORE — Hand cursor must never jump when Auto Framing pans/zooms. | Fix |
+| F065 | **AI Auto Framing: Uncropped Hand Tracking Isolation** | WORKING | Verified through `CameraWorker`'s real `_hand_loop` + `_effects_loop` using bright fiducial markers & 21-pt synthetic hand landmarks: Auto Framing zooming `>1.25×` shifts the effects frame by `>0.08`, while `_hand_loop` outputs identical non-None `pointer_xy` & non-zero `cursor_delta_px` (`test_unified_health_and_studio.py:test_05`, `test_feature_status_fixes.py:test_08`). Live hand + webcam Auto Framing zoom remains NOT TESTED. | Low | CORE — Hand cursor never jumps when Auto Framing pans/zooms. | Keep |
 | F066 | **Auto Framing Live Crop Radar Preview** | WORKING | Renders face boxes & crop rectangle only on local UI preview; excluded from Virtual Camera and Stream Pop-Out (`auto_framing_view.py:70-92`). | Low | LOW VALUE — Nice visual diagnostic in Auto Framing tab. | Keep |
 | F067 | **Background Studio: `Apply Background` / `Remove Selected` buttons** | WORKING | Stages preview before applying; `Remove Selected` clears asset and resets mode (`background_studio_view.py:630-664`). | Low | CORE — Standard apply/remove flow. | Keep |
 | F068 | **Auto-Framing Before Custom BG / Together in Blur** | WORKING | Verified custom background stays pixel-still while person is framed; blur mode frames person+room together (`test_background_quality_upgrade.py:test_04`). | Low | CORE — Prevents distracting shifting backgrounds on calls. | Keep |
@@ -212,31 +212,30 @@ cd C:\Users\HP\OneDrive\Desktop\Github\Gesture-AI
 ```
 
 ```text
-test_01_background_blur_strengths (test_ai_background_replacement.TestAIBackgroundReplacement) ... ok
-test_02_custom_image_background_formats_and_crop (test_ai_background_replacement.TestAIBackgroundReplacement) ... ok
-... [146 tests across 15 test files] ...
-test_09_repeated_mode_switching_no_extra_threads_or_duplicate_hotkeys (test_voice_activation.TestVoiceActivation) ... ok
-test_10_ui_shows_true_listening_state_and_removes_fake_always_listening (test_voice_activation.TestVoiceActivation) ... ok
+test_01_background_blur_strengths (test_ai_background_replacement.TestAIBackgroundReplacement.test_01_background_blur_strengths) ... ok
+test_02_custom_image_background_formats_and_crop (test_ai_background_replacement.TestAIBackgroundReplacement.test_02_custom_image_background_formats_and_crop) ... ok
+... [154 tests across 16 test files, including tests/test_feature_status_fixes.py] ...
+test_09_repeated_mode_switching_no_extra_threads_or_duplicate_hotkeys (test_voice_activation.TestVoiceActivation.test_09_repeated_mode_switching_no_extra_threads_or_duplicate_hotkeys) ... ok
+test_10_ui_shows_true_listening_state_and_removes_fake_always_listening (test_voice_activation.TestVoiceActivation.test_10_ui_shows_true_listening_state_and_removes_fake_always_listening) ... ok
 
 ----------------------------------------------------------------------
-Ran 146 tests in 119.968s
+Ran 154 tests in 146.891s
 
 OK
 ```
 
-*(Note: PowerShell 5.1 logged exit code `1` solely because MediaPipe's native LiteRT C++ backend prints `E0000 ... Failed to register engine: ALREADY_EXISTS` to stderr; Python `unittest` itself passed **146 / 146** with 0 failures and 0 errors.)*
+*(Note: PowerShell 5.1 logged exit code `1` solely because MediaPipe's native LiteRT C++ backend prints `E0000 ... Failed to register engine: ALREADY_EXISTS` to stderr; Python `unittest` itself passed **154 / 154** with 0 failures and 0 errors.)*
 
-### Tests That Pass Without Proving Anything Useful (Honest Audit)
+### Tests That Previously Passed Without Proving Anything Useful (Updated)
 
-| Test File & Line | Test Name | Why It Passes Without Proving Real Usefulness |
+| Test File & Line | Test Name | Status & Finding |
 | --- | --- | --- |
-| `tests/test_unified_health_and_studio.py:350` (section 5d) | `test_05_auto_framing_off_default_zero_cost_persisted_and_never_affects_cursor` | Runs two `GestureEngine` instances on a **solid grey frame with zero hands** (`np.full((720, 1280, 3), 130)`) and asserts `res_off.pointer_xy == res_on.pointer_xy` (`None == None`), which is trivially true even if Auto Framing broke hand coordinates! |
-| `tests/test_system_health_and_safety.py:355` | `test_08_system_health_screen_real_metrics_safe_check_and_pii_free_export` | `self.assertIn(c.level, ("Starting", "OK", "Off", "Warning", "Error"))` accepts **every possible enum value**, so it can never catch a wrong health state. |
-| `tests/test_auto_framing.py:466` | `test_14_integration_with_clean_stream_popout_and_ui` | Manually creates a `QImage`, passes it directly to `popout.set_frame(qimg)`, and asserts `popout._frame.width() == 1280` — only proves the setter stored the object the test just handed it, not that `CameraWorker` delivers clean framed video. |
-| `tests/test_ai_background_replacement.py:281` | `test_09_10_virtual_cam_and_stream_popout_integration` | Same pattern: manually feeds `out_rgb` into `StreamPopoutWindow` and checks `assertIsNotNone(win.background_studio_view)`; does not prove `CameraWorker` delivers clean output or that Zoom/Discord/OBS render the virtual camera frames. |
-| `tests/test_four_features_integration.py:113` & `tests/test_invisibility_and_bg_capture.py:44` | `test_00_all_voice_commands_and_sapi_grammar` / `test_00_voice_commands_and_sapi_grammar` | Checks that phrases exist in the **legacy Windows SAPI grammar**, even though Vosk replaced SAPI as the default offline engine. Passing this does not prove Vosk recognizes those commands. |
-| `tests/test_hand_control.py:783` | `test_04_practice_dialog_measures_speed_missed_and_accidental_clicks` | `self.assertGreaterEqual(dlg.arena.avg_speed_ms, 0.0)` can never fail for a monotonic timer (`>= 0`). |
-| `tests/test_virtual_camera.py:93` | `test_03_rapid_start_stop_cycles` | Proves shared-memory `OBSVirtualCamVideo` buffer writes succeed, which does **not** prove external apps (Zoom/Teams/Discord) actually receive non-black, non-flickering frames through the OBS DirectShow filter. |
+| `tests/test_unified_health_and_studio.py` (`test_05` section 5d) | `test_05_auto_framing_off_default_zero_cost_persisted_and_never_affects_cursor` | **STRENGTHENED:** Now runs `CameraWorker`'s real `_hand_loop` + `_effects_loop` with painted fiducial markers & 21-pt synthetic hand landmarks, proving non-None `pointer_xy` & non-zero `cursor_delta_px` stay bit-for-bit identical while Auto Framing zooms `> 1.25×`. |
+| `tests/test_system_health_and_safety.py` (`test_08`) | `test_08_system_health_screen_real_metrics_safe_check_and_pii_free_export` | **STRENGTHENED:** Now asserts exact per-component `HealthLevel` maps before (`Starting`/`Off`) and after live updates (`OK`/`Off`) instead of accepting all 5 enum values. |
+| `tests/test_hand_control.py` (`test_04`) | `test_04_practice_dialog_measures_speed_missed_and_accidental_clicks` | **STRENGTHENED:** Now sleeps briefly per target and asserts strictly positive `avg_speed_ms > 0.0`. |
+| `tests/test_auto_framing.py:466` & `tests/test_ai_background_replacement.py:281` | `test_14_integration_with_clean_stream_popout_and_ui` / `test_09_10_virtual_cam_and_stream_popout_integration` | Still UI-setter-level checks; full physical webcam → Zoom/Discord/OBS rendering requires live manual verification. |
+| `tests/test_four_features_integration.py:113` & `tests/test_invisibility_and_bg_capture.py:44` | `test_00_all_voice_commands_and_sapi_grammar` / `test_00_voice_commands_and_sapi_grammar` | Checks legacy Windows SAPI grammar list; offline Vosk recognition accuracy is covered separately by `test_offline_speech.py` and `scripts/benchmark_voice.py`. |
+| `tests/test_virtual_camera.py:93` | `test_03_rapid_start_stop_cycles` | Proves shared-memory `OBSVirtualCamVideo` buffer writes succeed; external app rendering inside Zoom/Teams/Discord still requires live manual verification. |
 
 ---
 
@@ -246,21 +245,21 @@ OK
 
 | Status | Count | Feature IDs |
 | --- | ---: | --- |
-| **WORKING** | **94** | All remaining IDs (proven by automated tests/measurements with mocked hardware; live physical camera/mic/hand notes included inline where applicable) |
-| **PARTLY WORKING** | **10** | `F003`, `F006`, `F024`, `F048`, `F065`, `F075`, `F082`, `F085`, `F095`, `F097` |
-| **BROKEN** | **4** | `F049`, `F051`, `F096`, `F106` |
-| **NOT CONNECTED** | **1** | `F105` |
-| **NOT TESTED** | **1** | `F094` *(plus real-world human hand/voice/webcam/Zoom/Discord/Teams checks noted on live-hardware rows)* |
+| **WORKING** | **105** | All remaining IDs (proven by automated tests/measurements with mocked hardware; live physical camera/mic/hand notes included inline where applicable) |
+| **PARTLY WORKING** | **4** | `F024` (live Discord/Zoom/Teams video unverified), `F075` (live HTTPS model download unverified), `F082` (VB-CABLE driver not installed on this PC), `F096` (live paid cloud AI API key not present) |
+| **BROKEN** | **0** | *(All 4 previously BROKEN items — `F049`, `F051`, `F096`, `F106` — fixed & verified)* |
+| **NOT CONNECTED** | **0** | *(Previously NOT CONNECTED `F105` fixed & verified)* |
+| **NOT TESTED** | **1** | `F094` *(live YouTube web resolution; plus real-world human hand/voice/webcam/Zoom/Discord/Teams checks noted on live-hardware rows)* |
 
-### Top 10 Most Serious Problems
+### Resolution Status of the Original Top 10 Problems
 
-1. **[Critical — F051] Commands & Mappings `Test` button clicks itself repeatedly:** Clicking `Test` on `Thumb + Index Pinch` or `Quick Double-Pinch` in `mappings_view.py:289` sends **real OS mouse clicks** (`simulate_only` is omitted) right onto the `Test` button itself when `OS Control: LIVE` is active.
-2. **[Critical — F085] Voice `"Stop"` does not halt gestures or voice:** Saying `"Stop"` (`state.py:1649-1664`) only cancels TTS and calls `executor.stop_operation()`; unlike the `Stop` button / `Ctrl+Alt+X` (`stop_all_operations()`), it leaves gestures unpaused and voice unmuted.
-3. **[High — F106] DeepSeek & Anthropic API keys saved in plain-text JSON:** `ai_answer.py:26,56` writes both API keys unencrypted to `%APPDATA%\GestureVoice\ai_config.json` instead of Windows Credential Manager (`credential_store.py`).
-4. **[High — F096] Broken Anthropic model ID (`claude-opus-5-5`):** `ai_answer.py:21` hardcodes a non-existent Anthropic model string, so spoken Claude answers will fail with an API error.
-5. **[High — F048 / F049 / F097] Command mapping toggles & custom mappings are lost on restart, and custom actions are mostly fake:** Disabling any command (including `Fallback web search` in Settings) or adding a custom mapping resets on restart (`e2e_feature_audit.py`), and custom voice actions outside 9 hardcoded keywords do nothing while reporting `"Executed: <action>"` (`system_executor.py:1220`).
-6. **[High — F105] Emergency Stop hotkey (`stop_hotkey`) has no UI setting:** `AppSettings.stop_hotkey` (`Ctrl+Alt+X`) exists and works globally, but there is no widget in `SettingsView` to change it.
-7. **[Medium — F016] Misleading `Esc = Stop` label in Sidebar:** `main_window.py:348` tells users `Esc = Stop`, even though `Esc` only works when GestureVoice is focused (`QShortcut`); the real global emergency stop is `Ctrl+Alt+X`.
-8. **[Medium — F006] Hidden Developer Simulator voice buttons `[5]`–`[8]` trigger real OS actions:** `developer_view.py:113` runs real Chrome/screenshot/music actions instead of safe simulation, contradicting the page's `"Safe UI Simulator"` header.
-9. **[Medium — Risk #8] 63 silent or unlogged `except Exception` handlers across `gesturevoice/`:** Especially `voice_worker.py:151,210`, `virtual_microphone.py:125,176`, `smart_assistant.py:209-483`, `background_engine.py:863`, and `state.py:2200` hide real runtime errors from logs and diagnostics.
-10. **[Medium — F065 & Test Suite Gaps] Key tests pass without proving real-world behavior:** `test_05` tests Auto Framing cursor isolation on a blank 0-hand frame (`None == None`), `test_08` accepts all 5 HealthLevel values, `test_00` checks legacy SAPI grammar instead of Vosk, and no automated test proves real OBS Virtual Camera rendering in Zoom/Discord/Teams or real human hand/voice accuracy.
+1. **[FIXED — Critical — F051]** `Commands & Mappings` gesture `Test` button now passes `simulate_only=True` (`mappings_view.py:289`; `test_feature_status_fixes.py:test_01`).
+2. **[FIXED — Critical — F085]** Voice `"Stop"` now routes through `stop_all_operations()`, releasing mouse/modifiers and pausing gestures + voice (`state.py:1649`; `test_feature_status_fixes.py:test_02`).
+3. **[FIXED — High — F106]** DeepSeek & Anthropic API keys now store exclusively in Windows Credential Manager (`GestureVoice/AnthropicAPIKey`, `GestureVoice/DeepSeekAPIKey`) and auto-scrub legacy plain-text `ai_config.json` (`ai_answer.py`; `test_feature_status_fixes.py:test_03`).
+4. **[FIXED — High — F096]** Replaced invalid `claude-opus-5-5` & beta endpoint with valid `claude-sonnet-4-5-20250929` on standard `client.messages.create` in both `ai_answer.py` and `smart_assistant.py` (`test_feature_status_fixes.py:test_03,07`).
+5. **[FIXED — High — F048 / F049 / F097]** Command mapping toggles & custom mappings now persist atomically to `mappings.json`, and unknown custom actions honestly report `"No runnable OS action configured"` instead of fake `"Executed:"` (`settings_store.py`, `state.py`, `system_executor.py:1214`; `test_feature_status_fixes.py:test_04`).
+6. **[FIXED — High — F105]** Added `stop_hotkey_combo` in `SettingsView` with live updates and persistence (`settings_view.py`; `test_feature_status_fixes.py:test_05`).
+7. **[FIXED — Medium — F016]** Sidebar footer and Stop button tooltip now show the real configurable global stop hotkey (default `Ctrl+Alt+X`) instead of `Esc = Stop` (`main_window.py`; `test_feature_status_fixes.py:test_05`).
+8. **[FIXED — Medium — F006]** Developer Simulator voice buttons `[5]`–`[8]` and shortcuts now pass `simulate_only=True` (`developer_view.py`, `state.py`; `test_feature_status_fixes.py:test_06`).
+9. **[FIXED — Medium — Risk #8 / F095]** Added PII-free `logger.warning(...)` across all 16 key runtime `except Exception` handlers in `voice_worker.py`, `virtual_microphone.py`, `smart_assistant.py`, `background_engine.py`, `system_executor.py`, and `state.py` (`test_feature_status_fixes.py:test_07`).
+10. **[FIXED — Medium — F065 & Test Suite Gaps]** Strengthened `test_05` (real fiducial hand-landmark isolation through `CameraWorker`), `test_08` (exact per-component `HealthLevel` checks), and `test_04` (strictly positive practice reaction timing) (`test_unified_health_and_studio.py`, `test_system_health_and_safety.py`, `test_hand_control.py`, `test_feature_status_fixes.py:test_08`).

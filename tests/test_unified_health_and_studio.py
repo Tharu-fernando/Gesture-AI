@@ -422,33 +422,112 @@ class TestUnifiedHealthAndStudio(unittest.TestCase):
                 worker.background_engine.close()
             worker.auto_framing.close()
 
-        # 5d. Verify Auto Framing zoom/crop NEVER alters hand tracking coordinates (two GestureEngines on same raw frame)
-        # In CameraWorker, _hand_loop reads `_latest_raw_bgr` directly BEFORE _effects_loop runs Auto Framing.
-        # Verify identical raw frame -> identical HandTrackingResult regardless of Auto Framing crop state.
-        ge_a = GestureEngine()
-        ge_b = GestureEngine()
+        # 5d. Verify Auto Framing zoom/crop NEVER alters hand tracking coordinates using REAL synthetic hand landmarks
+        # Paint a bright red hand fiducial on raw frames and run CameraWorker's real _hand_slot + _effects_loop.
+        from tests.test_hand_control import make_hand
+
+        def _make_fiducial_frame(mx: float, my: float) -> np.ndarray:
+            img = np.full((720, 1280, 3), 130, dtype=np.uint8)
+            px, py = int(round(mx * 1280)), int(round(my * 720))
+            img[max(0, py - 14):min(720, py + 14), max(0, px - 14):min(1280, px + 14)] = (255, 20, 20)
+            return img
+
+        def _find_fiducial_norm(rgb: np.ndarray) -> tuple[float, float] | None:
+            mask = (rgb[:, :, 0] > 210) & (rgb[:, :, 1] < 80) & (rgb[:, :, 2] < 80)
+            ys, xs = np.where(mask)
+            if xs.size == 0:
+                return None
+            return float(xs.mean() / rgb.shape[1]), float(ys.mean() / rgb.shape[0])
+
+        f1 = _make_fiducial_frame(0.70, 0.58)
+        f2 = _make_fiducial_frame(0.75, 0.55)
+
+        # First prove Auto Framing genuinely zooms & shifts the marker on the effects path
         af_zoom = AutoFramingEngine(detect_fn=lambda _img: [FaceBox(0.15, 0.15, 0.25, 0.25, 0.95)])
         af_zoom.set_enabled(True)
         af_zoom.set_mode("single")
         af_zoom.set_max_zoom(2.0)
         try:
-            raw_bgr = np.full((720, 1280, 3), 130, dtype=np.uint8)
-            raw_rgb = raw_bgr[:, :, ::-1].copy()
-            # Run Auto Framing zoom on display path (simulating _effects_loop)
-            for _ in range(8):
+            for _ in range(10):
                 af_zoom._last_frame_ts -= 0.12
-                cropped_rgb, st_z = af_zoom.apply(raw_rgb)
-            self.assertGreater(st_z.current_zoom, 1.05)
-
-            # Both hand trackers receive the uncropped raw_bgr (as CameraWorker._hand_loop always does)
-            res_off = ge_a.process_frame(raw_bgr)
-            res_on = ge_b.process_frame(raw_bgr)
-            self.assertEqual(res_off.pointer_xy, res_on.pointer_xy)
-            self.assertEqual(res_off.cursor_delta_px, res_on.cursor_delta_px)
+                cropped_rgb, st_z = af_zoom.apply(f1)
+            self.assertGreater(st_z.current_zoom, 1.25)
+            framed_pos = _find_fiducial_norm(cropped_rgb)
+            # Either the zoomed crop pushed the marker off-screen OR shifted its x coordinate significantly
+            self.assertTrue(
+                framed_pos is None or abs(framed_pos[0] - 0.70) > 0.08,
+                f"Expected Auto Framing zoom to shift fiducial, got {framed_pos}",
+            )
         finally:
-            ge_a.close()
-            ge_b.close()
             af_zoom.close()
+
+        # Now run two CameraWorker pipelines (Auto Framing OFF vs ON & zoomed) with deterministic landmark extraction
+        def _run_worker_pair(enable_af: bool) -> list:
+            w = CameraWorker(camera_index=0, mirror=False, gesture_enabled=True)
+            w.auto_framing.close()
+            w.auto_framing = AutoFramingEngine(detect_fn=lambda _img: [FaceBox(0.15, 0.15, 0.25, 0.25, 0.95)])
+            w.auto_framing.set_enabled(enable_af)
+            w.auto_framing.set_mode("single" if enable_af else "manual")
+            w.auto_framing.set_max_zoom(2.0)
+            # Pre-converge zoom on effects path when enabled
+            if enable_af:
+                for _ in range(10):
+                    w.auto_framing._last_frame_ts -= 0.12
+                    _, st_pre = w.auto_framing.apply(f1)
+                self.assertGreater(st_pre.current_zoom, 1.25)
+
+            ts_val = [100.0]
+            ge = GestureEngine(model_path="__no_model__", clock_fn=lambda: ts_val[0])
+            ge.set_screen_size(1920, 1080)
+            captured: list = []
+
+            def _process_from_fiducial(rgb: np.ndarray):
+                pos = _find_fiducial_norm(rgb)
+                self.assertIsNotNone(pos, "Hand loop must see uncropped fiducial!")
+                ts_val[0] += 0.033
+                return ge.process_landmarks(make_hand(pos[0], pos[1], index_up=True))
+
+            w.engine.process_frame = _process_from_fiducial
+            w._fast_hand_action_cb = lambda r: captured.append((r.pointer_xy, r.cursor_delta_px))
+            w._running = True
+            t_hand = threading.Thread(target=w._hand_loop, daemon=True)
+            t_fx = threading.Thread(target=w._effects_loop, daemon=True)
+            t_hand.start()
+            t_fx.start()
+            try:
+                for frm in (f1, f2):
+                    now_ts = time.perf_counter()
+                    w._hand_slot.publish(frm, now_ts)
+                    w._fx_slot.publish(frm, now_ts)
+                    deadline = time.perf_counter() + 1.5
+                    want = len(captured) + 1
+                    while len(captured) < want and time.perf_counter() < deadline:
+                        time.sleep(0.01)
+            finally:
+                w._running = False
+                w._hand_slot.close()
+                w._fx_slot.close()
+                t_hand.join(timeout=1.0)
+                t_fx.join(timeout=1.0)
+                ge.close()
+                w.invisibility.close()
+                w.bg_engine.close()
+                w.auto_framing.close()
+                w.engine.close()
+            return captured
+
+        import threading
+
+        res_off = _run_worker_pair(enable_af=False)
+        res_on = _run_worker_pair(enable_af=True)
+        self.assertEqual(len(res_off), 2)
+        self.assertEqual(len(res_on), 2)
+        # Non-None pointer coordinates & non-zero cursor delta on frame 2, identical regardless of Auto Framing zoom!
+        self.assertIsNotNone(res_off[1][0])
+        self.assertIsNotNone(res_on[1][0])
+        self.assertNotEqual(res_off[1][1], (0.0, 0.0))
+        self.assertEqual(res_off[1][0], res_on[1][0])
+        self.assertEqual(res_off[1][1], res_on[1][1])
 
 
 if __name__ == "__main__":

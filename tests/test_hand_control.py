@@ -797,13 +797,15 @@ class TestStep4UIAndSettingsAndPractice(unittest.TestCase):
                 dlg.arena.record_external_click(QPointF(5.0, 5.0))
                 self.assertEqual(dlg.arena.missed_clicks, 1)
 
-                # Hit all 7 targets dead-center
+                # Hit all 7 targets dead-center with measurable reaction delay
+                import time as _time
                 for _ in range(len(_TARGET_POSITIONS)):
+                    _time.sleep(0.005)
                     c = dlg.arena.target_rect().center()
                     dlg.arena.record_external_click(c)
                 self.assertEqual(dlg.arena.hits, len(_TARGET_POSITIONS))
                 self.assertEqual(dlg.arena.phase, "scroll")
-                self.assertGreaterEqual(dlg.arena.avg_speed_ms, 0.0)
+                self.assertGreater(dlg.arena.avg_speed_ms, 0.0)
 
                 # Click during scroll drill counts as accidental click
                 dlg.arena.record_external_click(QPointF(200.0, 150.0))

@@ -348,11 +348,43 @@ class TestCriticalAndHighHealthFixes(unittest.TestCase):
                 probe_mic_fn=lambda: True,
                 problem_store=store,
             )
-            # All 5 required components present with valid Starting / OK / Off / Warning / Error states
+            # All 5 required components present with exact expected startup states (not vacuous all-5 check)
             comp_names = [c.name for c in snap.components]
             self.assertEqual(comp_names, ["Camera", "Microphone", "Hand Tracking", "Voice", "Virtual Camera"])
-            for c in snap.components:
-                self.assertIn(c.level, ("Starting", "OK", "Off", "Warning", "Error"))
+            by_name = {c.name: c.level for c in snap.components}
+            self.assertEqual(
+                by_name,
+                {
+                    "Camera": "Starting",
+                    "Microphone": "Starting",
+                    "Hand Tracking": "Starting",
+                    "Voice": "Starting",
+                    "Virtual Camera": "Off",
+                },
+            )
+
+            # Once camera, mic, and MediaPipe report live, levels must transition strictly to OK
+            ctrl.update_camera_status("Camera #0 Live (MSMF • MediaPipe 21-pt AI)", True)
+            ctrl.update_hand_tracker_status("MediaPipe 21-pt AI", False, "")
+            ctrl.update_voice_status("Hold Ctrl+Alt+Space to speak", True)
+            snap_live = run_safe_self_check(
+                ctrl,
+                sampler,
+                probe_camera_fn=lambda _i: True,
+                probe_mic_fn=lambda: True,
+                problem_store=store,
+            )
+            by_name_live = {c.name: c.level for c in snap_live.components}
+            self.assertEqual(
+                by_name_live,
+                {
+                    "Camera": "OK",
+                    "Microphone": "OK",
+                    "Hand Tracking": "OK",
+                    "Voice": "OK",
+                    "Virtual Camera": "Off",
+                },
+            )
 
             # Real measured RAM & threads (never hardcoded zero/fake)
             self.assertGreater(snap.metrics.rss_mb, 10.0)

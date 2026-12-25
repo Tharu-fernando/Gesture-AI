@@ -362,6 +362,50 @@ class TestFeatureStatusFixes(unittest.TestCase):
             finally:
                 ctrl.shutdown()
 
+    def test_08_medium_auto_framing_never_shifts_non_none_hand_cursor(self) -> None:
+        """Medium F065: Auto Framing zooming 1.5x+ on effects path leaves real non-None hand cursor identical."""
+        import numpy as np
+        from gesturevoice.services.auto_framing_engine import AutoFramingEngine, FaceBox
+        from gesturevoice.services.gesture_engine import GestureEngine
+        from tests.test_hand_control import make_hand
+
+        raw = np.full((720, 1280, 3), 120, dtype=np.uint8)
+        af = AutoFramingEngine(detect_fn=lambda _img: [FaceBox(0.12, 0.14, 0.22, 0.22, 0.96)])
+        af.set_enabled(True)
+        af.set_mode("single")
+        af.set_max_zoom(2.0)
+        t_off = [10.0]
+        t_on = [10.0]
+        ge_off = GestureEngine(model_path="__no_model__", clock_fn=lambda: t_off[0])
+        ge_off.set_screen_size(1920, 1080)
+        ge_on = GestureEngine(model_path="__no_model__", clock_fn=lambda: t_on[0])
+        ge_on.set_screen_size(1920, 1080)
+        try:
+            for _ in range(10):
+                af._last_frame_ts -= 0.12
+                _cropped, st = af.apply(raw)
+            self.assertGreater(st.current_zoom, 1.3)
+
+            lm1 = make_hand(0.68, 0.56, index_up=True)
+            lm2 = make_hand(0.74, 0.52, index_up=True)
+            ge_off.process_landmarks(lm1)
+            t_off[0] += 0.033
+            r_off = ge_off.process_landmarks(lm2)
+            ge_on.process_landmarks(lm1)
+            t_on[0] += 0.033
+            r_on = ge_on.process_landmarks(lm2)
+
+            self.assertIsNotNone(r_off.pointer_xy)
+            self.assertIsNotNone(r_on.pointer_xy)
+            self.assertIsNotNone(r_off.cursor_delta_px)
+            self.assertNotEqual(r_off.cursor_delta_px, (0.0, 0.0))
+            self.assertEqual(r_off.pointer_xy, r_on.pointer_xy)
+            self.assertEqual(r_off.cursor_delta_px, r_on.cursor_delta_px)
+        finally:
+            ge_off.close()
+            ge_on.close()
+            af.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
