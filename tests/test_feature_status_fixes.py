@@ -115,6 +115,62 @@ class TestFeatureStatusFixes(unittest.TestCase):
             finally:
                 ctrl.shutdown()
 
+    def test_03_high_ai_keys_use_credential_manager_and_valid_claude_model(self) -> None:
+        """High F106 & F096: DeepSeek/Anthropic keys must never be written to plain-text JSON; Claude model must be valid."""
+        from unittest.mock import patch
+        from gesturevoice.services import ai_answer
+
+        # 1. Valid Anthropic model ID (must not be bogus 'claude-opus-5-5')
+        self.assertNotEqual(ai_answer.MODEL, "claude-opus-5-5")
+        self.assertTrue(
+            ai_answer.MODEL.startswith("claude-"),
+            f"Unexpected Claude model ID: {ai_answer.MODEL}",
+        )
+
+        # 2. Saving DeepSeek & Anthropic keys must NOT create or write secrets into plain-text ai_config.json
+        with tempfile.TemporaryDirectory() as td:
+            fake_cfg = Path(td) / "ai_config.json"
+            vault: dict[str, str] = {}
+
+            def _fake_save(target: str, secret: str) -> bool:
+                if secret.strip():
+                    vault[target] = secret.strip()
+                else:
+                    vault.pop(target, None)
+                return True
+
+            def _fake_load(target: str) -> str:
+                return vault.get(target, "")
+
+            def _fake_delete(target: str) -> bool:
+                vault.pop(target, None)
+                return True
+
+            with (
+                patch.object(ai_answer, "_CONFIG_PATH", fake_cfg),
+                patch.object(ai_answer, "save_secret", _fake_save, create=True),
+                patch.object(ai_answer, "load_secret", _fake_load, create=True),
+                patch.object(ai_answer, "delete_secret", _fake_delete, create=True),
+            ):
+                ai_answer.save_key("sk-ant-secret-test-999")
+                ai_answer.save_deepseek_key("sk-ds-secret-test-888")
+
+                # Plain-text JSON must NEVER contain the keys!
+                if fake_cfg.exists():
+                    raw = fake_cfg.read_text(encoding="utf-8")
+                    self.assertNotIn("sk-ant-secret-test-999", raw)
+                    self.assertNotIn("sk-ds-secret-test-888", raw)
+
+                # Must load back cleanly from Windows Credential Manager
+                self.assertEqual(ai_answer.load_saved_key(), "sk-ant-secret-test-999")
+                self.assertEqual(ai_answer.load_saved_deepseek_key(), "sk-ds-secret-test-888")
+
+                # Deleting clears from vault
+                ai_answer.save_key("")
+                ai_answer.save_deepseek_key("")
+                self.assertEqual(ai_answer.load_saved_key(), "")
+                self.assertEqual(ai_answer.load_saved_deepseek_key(), "")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
