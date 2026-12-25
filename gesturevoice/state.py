@@ -44,7 +44,12 @@ from gesturevoice.services.credential_store import (
     has_secret,
     save_secret,
 )
-from gesturevoice.services.settings_store import load_settings_with_meta, save_settings
+from gesturevoice.services.settings_store import (
+    load_mappings,
+    load_settings_with_meta,
+    save_mappings,
+    save_settings,
+)
 from gesturevoice.services.speech_engines import ONLINE_BACKUP_PROVIDER
 from gesturevoice.services.speech_output import SpeechOutput
 from gesturevoice.services.system_executor import SystemExecutor, UIPI_BLOCKED_MESSAGE
@@ -135,7 +140,7 @@ class AppController(QObject):
         self.settings, self._migrated_from_google = load_settings_with_meta(self._settings_path)
         if self._migrated_from_google:
             save_settings(self.settings, self._settings_path)
-        self.mappings: list[CommandMapping] = default_mappings()
+        self.mappings: list[CommandMapping] = load_mappings(self._settings_path)
         self.events: list[ActivityEvent] = []
         self.executor = SystemExecutor()
         self.speech = SpeechOutput(rate=self.settings.speech_rate)
@@ -2311,10 +2316,12 @@ class AppController(QObject):
         m = self.find_mapping(mapping_id)
         if m and m.enabled != enabled:
             m.enabled = enabled
+            save_mappings(self.mappings, self._settings_path)
             self.mappings_changed.emit()
 
     def add_mapping(self, mapping: CommandMapping) -> None:
         self.mappings.append(mapping)
+        save_mappings(self.mappings, self._settings_path)
         self.mappings_changed.emit()
         self.log_event(
             ActivityEvent.create(
@@ -2330,6 +2337,7 @@ class AppController(QObject):
         before = len(self.mappings)
         self.mappings = [m for m in self.mappings if m.id != mapping_id]
         if len(self.mappings) != before:
+            save_mappings(self.mappings, self._settings_path)
             self.mappings_changed.emit()
 
     # --- Settings ---

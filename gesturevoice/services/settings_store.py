@@ -18,6 +18,8 @@ from gesturevoice.models import (
     VALID_VOICE_ACTIVATION_MODES,
     VALID_VOICE_ENGINE_MODES,
     AppSettings,
+    CommandMapping,
+    default_mappings,
 )
 
 logger = logging.getLogger(__name__)
@@ -138,4 +140,79 @@ def save_settings(settings: AppSettings, path: Path | None = None) -> bool:
         return True
     except Exception as exc:
         logger.warning("Failed to save settings to %s: %s", cfg_path, exc)
+        return False
+
+
+def _mappings_path(settings_path: Path | None = None) -> Path:
+    base = settings_path or default_settings_path()
+    return base.with_name("mappings.json")
+
+
+def load_mappings(settings_path: Path | None = None) -> list[CommandMapping]:
+    """Load persisted mapping ON/OFF overrides and user custom mappings safely."""
+    merged = default_mappings()
+    mpath = _mappings_path(settings_path)
+    if not mpath.is_file():
+        return merged
+    try:
+        raw = json.loads(mpath.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return merged
+    except Exception as exc:
+        logger.warning("Could not read mappings file %s (%s); using defaults.", mpath, exc)
+        return merged
+
+    enabled_map = raw.get("enabled_overrides")
+    if isinstance(enabled_map, dict):
+        for m in merged:
+            if m.id in enabled_map and isinstance(enabled_map[m.id], bool):
+                m.enabled = enabled_map[m.id]
+
+    known_ids = {m.id for m in merged}
+    custom_list = raw.get("custom_mappings")
+    if isinstance(custom_list, list):
+        for item in custom_list:
+            if not isinstance(item, dict):
+                continue
+            mid = str(item.get("id", "")).strip()
+            mod = item.get("modality")
+            trig = str(item.get("trigger", "")).strip()
+            act = str(item.get("action", "")).strip()
+            if not mid or mid in known_ids or mod not in ("gesture", "voice") or not trig or not act:
+                continue
+            merged.append(
+                CommandMapping(
+                    id=mid,
+                    modality=mod,
+                    trigger=trig,
+                    action=act,
+                    description=str(item.get("description", "Custom user command mapping.")),
+                    category=str(item.get("category", "General")),
+                    enabled=bool(item.get("enabled", True)),
+                )
+            )
+            known_ids.add(mid)
+    return merged
+
+
+def save_mappings(mappings: list[CommandMapping], settings_path: Path | None = None) -> bool:
+    """Atomically save built-in mapping ON/OFF states and custom user mappings."""
+    mpath = _mappings_path(settings_path)
+    default_ids = {m.id for m in default_mappings()}
+    enabled_overrides = {m.id: bool(m.enabled) for m in mappings if m.id in default_ids}
+    custom_mappings = [asdict(m) for m in mappings if m.id not in default_ids]
+    try:
+        mpath.parent.mkdir(parents=True, exist_ok=True)
+        tmp = mpath.with_suffix(".json.tmp")
+        tmp.write_text(
+            json.dumps(
+                {"enabled_overrides": enabled_overrides, "custom_mappings": custom_mappings},
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        os.replace(tmp, mpath)
+        return True
+    except Exception as exc:
+        logger.warning("Failed to save mappings to %s: %s", mpath, exc)
         return False

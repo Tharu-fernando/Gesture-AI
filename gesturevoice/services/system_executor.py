@@ -1217,7 +1217,15 @@ class SystemExecutor:
                 subprocess.Popen([code_bin])
                 return "Opened Visual Studio Code"
 
-        return f"Executed: {action_text}"
+        url_m = re.search(r"https?://\S+", action_text)
+        if url_m:
+            return self.open_url(url_m.group(0))
+
+        opened = self.open_app(action_text, exact_only=True)
+        if opened:
+            return opened
+
+        return f"No runnable OS action configured for: {action_text}"
 
     def _tap_vk(self, vk_code: int) -> None:
         if not self._is_windows:

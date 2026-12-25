@@ -171,6 +171,47 @@ class TestFeatureStatusFixes(unittest.TestCase):
                 self.assertEqual(ai_answer.load_saved_key(), "")
                 self.assertEqual(ai_answer.load_saved_deepseek_key(), "")
 
+    def test_04_high_mapping_toggles_and_custom_mappings_persist_and_honest_execution(self) -> None:
+        """High F048/F049/F097: Mapping toggles & custom mappings survive restart, and unknown custom actions never fake 'Executed:'."""
+        from gesturevoice.models import CommandMapping
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "settings.json"
+            ctrl1 = AppController(settings_path=cfg_path)
+            try:
+                ctrl1.set_mapping_enabled("v_catch_all", True)
+                ctrl1.set_mapping_enabled("v_play_music", False)
+                ctrl1.add_mapping(
+                    CommandMapping(
+                        id="custom_coffee",
+                        modality="voice",
+                        trigger='Say "Brew coffee"',
+                        action="Make me espresso",
+                        description="Custom test mapping",
+                        category="General",
+                        enabled=True,
+                    )
+                )
+            finally:
+                ctrl1.shutdown()
+
+            # Restart with fresh controller pointing at same settings folder
+            ctrl2 = AppController(settings_path=cfg_path)
+            ctrl2.executor = SystemExecutor(mouse_backend=_MockMouseBackend())
+            ctrl2.set_os_control_enabled(True)
+            try:
+                self.assertTrue(ctrl2.find_mapping("v_catch_all").enabled, "v_catch_all toggle must survive restart")
+                self.assertFalse(ctrl2.find_mapping("v_play_music").enabled, "Disabled mapping must stay disabled after restart")
+                custom = ctrl2.find_mapping("custom_coffee")
+                self.assertIsNotNone(custom, "Custom mapping must survive restart")
+
+                # Triggering a custom action with no runnable OS target must NOT falsely say "Executed:"
+                res = ctrl2.executor.execute_voice_action("custom_coffee", "Make me espresso", "Brew coffee")
+                self.assertNotIn("Executed:", res, f"Fake success reported for unrunnable custom action: {res}")
+                self.assertIn("no runnable", res.lower())
+            finally:
+                ctrl2.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
