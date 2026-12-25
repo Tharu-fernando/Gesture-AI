@@ -13,6 +13,7 @@ Architecture (low-latency cursor tracking):
 from __future__ import annotations
 
 import ctypes
+import logging
 import platform
 import queue
 import threading
@@ -29,6 +30,8 @@ from gesturevoice.services.background_engine import BackgroundReplacementEngine,
 from gesturevoice.services.gesture_engine import GestureEngine, HandTrackingResult
 from gesturevoice.services.invisibility_engine import InvisibilityEngine, InvisibilityStatus
 from gesturevoice.services.virtual_camera import OBSVirtualCamOutput, VirtualCamStatus, is_obs_virtualcam_installed
+
+logger = logging.getLogger(__name__)
 
 
 def _boost_thread_priority() -> None:
