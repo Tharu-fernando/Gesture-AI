@@ -1504,10 +1504,26 @@ class AppController(QObject):
         transcript: str,
         confidence: float = 0.94,
         source_backend: str = "",
+        simulate_only: bool = False,
     ) -> None:
-        """Process a recognized (or simulated) voice command transcript."""
+        """Process a recognized (or safely simulated) voice command transcript."""
         cleaned = transcript.strip()
         if not cleaned:
+            return
+        if simulate_only:
+            self._last_voice = f'"{cleaned}"'
+            self._command_count += 1
+            msg = f'[Simulated] Voice "{cleaned}"'
+            self.voice_command_detected.emit(cleaned, msg, confidence)
+            self.log_event(
+                ActivityEvent.create(
+                    modality="voice",
+                    trigger=f'"{cleaned}" (Simulated)',
+                    action=msg,
+                    confidence=confidence,
+                    status="info",
+                )
+            )
             return
 
         if not self._voice_enabled:

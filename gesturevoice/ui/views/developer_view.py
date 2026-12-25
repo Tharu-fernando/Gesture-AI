@@ -110,7 +110,9 @@ class DeveloperSimulatorView(QWidget):
         for idx, (label, phrase, conf) in enumerate(voice_items):
             btn = QPushButton(label)
             btn.setObjectName("SimVoiceBtn")
-            btn.clicked.connect(lambda _=False, p=phrase, c=conf: controller.trigger_voice_command(p, c))
+            btn.clicked.connect(
+                lambda _=False, p=phrase, c=conf: controller.trigger_voice_command(p, c, simulate_only=True)
+            )
             v_grid.addWidget(btn, idx // 2, idx % 2)
         v_layout.addLayout(v_grid)
         cols.addWidget(v_box, 1)
@@ -119,16 +121,16 @@ class DeveloperSimulatorView(QWidget):
         layout.addWidget(card)
         layout.addStretch()
 
-        # Keys 1-8 live ONLY on this hidden Developer page and NEVER trigger real mouse actions
+        # Keys 1-8 live ONLY on this hidden Developer page and NEVER trigger real OS actions
         shortcut_map = {
             "1": lambda: controller.trigger_gesture("g_index_move", 0.97, simulate_only=True),
             "2": lambda: controller.trigger_gesture("g_pinch_click", 0.96, simulate_only=True),
             "3": lambda: controller.trigger_gesture("g_two_fingers_up", 0.94, simulate_only=True),
             "4": lambda: controller.trigger_gesture("g_open_palm", 0.99, simulate_only=True),
-            "5": lambda: controller.trigger_voice_command("Open Chrome", 0.96),
-            "6": lambda: controller.trigger_voice_command("Take a screenshot", 0.95),
-            "7": lambda: controller.trigger_voice_command("Play music", 0.93),
-            "8": lambda: controller.trigger_voice_command("Stop", 0.99),
+            "5": lambda: controller.trigger_voice_command("Open Chrome", 0.96, simulate_only=True),
+            "6": lambda: controller.trigger_voice_command("Take a screenshot", 0.95, simulate_only=True),
+            "7": lambda: controller.trigger_voice_command("Play music", 0.93, simulate_only=True),
+            "8": lambda: controller.trigger_voice_command("Stop", 0.99, simulate_only=True),
         }
         for key, fn in shortcut_map.items():
             sc = QShortcut(QKeySequence(key), self)

@@ -249,6 +249,34 @@ class TestFeatureStatusFixes(unittest.TestCase):
             finally:
                 ctrl2.shutdown()
 
+    def test_06_medium_developer_simulator_voice_buttons_never_run_real_os_actions(self) -> None:
+        """Medium F006: Safe UI Simulator voice buttons [5]-[8] must NOT launch real Chrome/screenshots/music."""
+        from unittest.mock import patch
+        from PySide6.QtWidgets import QPushButton
+        from gesturevoice.ui.views.developer_view import DeveloperSimulatorView
+
+        with tempfile.TemporaryDirectory() as td:
+            ctrl = AppController(settings_path=Path(td) / "settings.json")
+            ctrl.executor = SystemExecutor(mouse_backend=_MockMouseBackend())
+            ctrl.set_os_control_enabled(True)
+            ctrl.update_settings(speak_confirmations=False)
+            real_calls: list[str] = []
+            with (
+                patch.object(ctrl.executor, "open_chrome", lambda: (real_calls.append("chrome"), "ok")[1]),
+                patch.object(ctrl.executor, "take_screenshot", lambda: (real_calls.append("shot"), "ok")[1]),
+                patch.object(ctrl.executor, "play_music", lambda: (real_calls.append("music"), "ok")[1]),
+            ):
+                dev = DeveloperSimulatorView(ctrl)
+                try:
+                    voice_btns = [b for b in dev.findChildren(QPushButton) if b.objectName() == "SimVoiceBtn"]
+                    self.assertEqual(len(voice_btns), 4)
+                    for b in voice_btns[:3]:  # Open Chrome, Take a screenshot, Play music
+                        b.click()
+                    self.assertEqual(real_calls, [], f"Developer Simulator ran real OS actions: {real_calls}")
+                finally:
+                    dev.close()
+                    ctrl.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
