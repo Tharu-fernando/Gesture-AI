@@ -21,7 +21,7 @@ class StatusMetricCard(QFrame):
         super().__init__(parent)
         self.setObjectName("Card")
         self.setMinimumWidth(0)
-        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum)
         self._accent = accent_color
 
         layout = QHBoxLayout(self)
@@ -41,9 +41,11 @@ class StatusMetricCard(QFrame):
             f"color: {COLORS['text_muted']}; font-size: 10px; font-weight: 700; letter-spacing: 0.6px;"
         )
         self.lbl_value = QLabel(value)
-        self.lbl_value.setStyleSheet("font-size: 15px; font-weight: 700;")
+        self.lbl_value.setWordWrap(True)
+        self.lbl_value.setStyleSheet("font-size: 14px; font-weight: 700;")
         self.lbl_detail = QLabel(detail)
         self.lbl_detail.setObjectName("MutedLabel")
+        self.lbl_detail.setWordWrap(True)
         self.lbl_detail.setMinimumWidth(0)
         self.lbl_detail.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
 
