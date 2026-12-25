@@ -216,7 +216,7 @@ class FloatingHUD(QWidget):
         """Restore saved HUD coordinates (or default top-right) clamped inside a visible monitor."""
         s = self.controller.settings
         self.adjustSize()
-        if s.hud_pos_x >= 0 or s.hud_pos_y >= 0:
+        if not (s.hud_pos_x == -1 and s.hud_pos_y == -1):
             target = QPoint(s.hud_pos_x, s.hud_pos_y)
         else:
             scr = QGuiApplication.primaryScreen()
